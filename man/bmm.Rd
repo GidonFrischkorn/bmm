@@ -113,6 +113,7 @@ The following models are supported:
 \item m3(resp_cats, num_options, choice_rule, version)
 \item mixture2p(resp_error)
 \item mixture3p(resp_error, nt_features, set_size, regex)
+\item mpt(trees, tree_id, covariates, simplex, restrictions, links)
 \item rdm(rt, response, n_choices, version, accumulators, links)
 \item sdm(resp_error, version)
 \item sdt_cdp(response, stimulus, n_new, n_old, dist, threshold_type, links)
