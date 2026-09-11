@@ -150,12 +150,41 @@ check_formula.bmmodel <- function(model, data, formula) {
     bmmformula(kappa ~ 1, thetat ~ 1) or bmf(kappa ~ 1, thetat ~ 1)"
   )
 
+  formula <- rename_deprecated_parameters(model, formula)
+
   wpar <- unrecognized_parameters(model, formula)
   stopif(length(wpar), "Unrecognized model parameters: {collapse_comma(wpar)}")
 
   formula <- add_missing_parameters(model, formula)
   warn_predictor_parameter_clash(data, formula)
   NextMethod("check_formula")
+}
+
+# A model that renames a parameter lists the old name in deprecated_parameters,
+# so that formulas written against the old name keep working for a release
+# instead of failing as an unrecognized parameter.
+rename_deprecated_parameters <- function(model, formula) {
+  renames <- model$deprecated_parameters
+  used <- intersect(names(renames), names(formula))
+  if (length(used) == 0) {
+    return(formula)
+  }
+
+  new_names <- unlist(renames[used], use.names = FALSE)
+  warning2(
+    "The parameter(s) {collapse_comma(used)} were renamed to \\
+    {collapse_comma(new_names)}. The old name(s) still work, but will be \\
+    removed in a future release."
+  )
+
+  out <- unclass(formula)
+  for (i in seq_along(used)) {
+    if (is_formula(out[[used[i]]])) {
+      out[[used[i]]][[2]] <- as.name(new_names[i])
+    }
+  }
+  names(out)[match(used, names(out))] <- new_names
+  new_bmmformula(out)
 }
 
 # A predictor whose name matches a predicted parameter is flagged non-linear
@@ -182,23 +211,6 @@ warn_predictor_parameter_clash <- function(data, formula) {
 #' @export
 check_formula.default <- function(model, data, formula) {
   formula
-}
-
-#' @export
-check_formula.non_targets <- function(model, data, formula) {
-  set_size_var <- model$other_vars$set_size
-  pred_list <- rhs_vars(formula, collapse = FALSE)
-  has_set_size <- vapply(pred_list, function(x) set_size_var %in% x, logical(1))
-  ss_forms <- formula[has_set_size]
-  intercepts <- vapply(ss_forms, has_intercept, logical(1))
-  stopif(
-    any(intercepts),
-    "The formula for parameter(s) {names(ss_forms)[intercepts]} contains \\
-    an intercept and also uses set_size as a predictor. This model requires \\
-    that the intercept is supressed when set_size is used as predictor. \\
-    Try using 0 + {set_size_var} instead."
-  )
-  NextMethod("check_formula")
 }
 
 #' @title Convert `bmmformula` objects to `brmsformula` objects
