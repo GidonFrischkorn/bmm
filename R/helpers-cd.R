@@ -328,3 +328,73 @@ cd_fit_diagnostics <- function(fit) {
     mean_chain_time = mean_chain_time
   )
 }
+
+############################################################################# !
+# SET-SIZE 1 PRIOR CONSTRAINTS (change detection copies)                 ####
+############################################################################# !
+# Verbatim copies of constrain_set_size1_fixef() / constrain_set_size1_ranef()
+# from R/helpers-prior.R, plus the shared body of .configure_prior_imm() and
+# .configure_prior_mixture3p(). The change detection models own these copies so
+# that they keep working when the continuous reproduction models move to the
+# circular-mixture custom family, which removes all three originals.
+
+.cd_constrain_set_size1_fixef <- function(formula, nlpars, set_size_var, prior_value) {
+  nl_pforms <- formula$pforms[nlpars]
+  has_setsize <- vapply(nl_pforms, function(x) set_size_var %in% rhs_vars(x), logical(1))
+
+  if (!any(has_setsize)) {
+    return(NULL)
+  }
+
+  brms::prior_(prior_value,
+    class = "b",
+    coef = paste0(set_size_var, 1),
+    nlpar = nlpars[has_setsize]
+  )
+}
+
+.cd_constrain_set_size1_ranef <- function(formula, nlpars, set_size_var, prior_value) {
+  re_terms_list <- lapply(nlpars, function(nlp) {
+    bterms <- brms::brmsterms(formula$pforms[[nlp]])
+    re <- bterms$dpars$mu$re
+    if (NROW(re) > 0) {
+      data.frame(nlpar = nlp, group = re$group, form = I(re$form), stringsAsFactors = FALSE)
+    }
+  })
+
+  re_terms_df <- do.call(rbind, re_terms_list)
+  if (is.null(re_terms_df)) {
+    return(NULL)
+  }
+
+  has_setsize <- vapply(re_terms_df$form, function(x) set_size_var %in% rhs_vars(x), logical(1))
+
+  if (!any(has_setsize)) {
+    return(NULL)
+  }
+
+  brms::prior_(prior_value,
+    class = "sd",
+    coef = paste0(set_size_var, 1),
+    group = re_terms_df$group[has_setsize],
+    nlpar = re_terms_df$nlpar[has_setsize]
+  )
+}
+
+# Shared body of .configure_prior_imm() and .configure_prior_mixture3p(), which
+# differ only in `nlpars` and the fixed-effect prior value.
+.cd_configure_prior_set_size1 <- function(model, data, formula, nlpars, fixef_value) {
+  prior <- brms::empty_prior()
+  set_size_var <- model$other_vars$set_size
+
+  # Models with non-target errors need constant priors on set-size 1 factors
+  set_size_is_factor_with_level1 <- any(data$ss_numeric == 1) &&
+    !is.numeric(data[[set_size_var]])
+  if (!set_size_is_factor_with_level1) {
+    return(prior)
+  }
+
+  prior +
+    .cd_constrain_set_size1_fixef(formula, nlpars, set_size_var, fixef_value) +
+    .cd_constrain_set_size1_ranef(formula, nlpars, set_size_var, "constant(1e-8)")
+}
