@@ -849,6 +849,14 @@ configure_fit.bmmformula <- function(formula, data = NULL, model = NULL, prior =
   model <- check_model(model, data, formula)
   data <- check_data(model, data, formula)
   formula <- check_formula(model, data, formula)
+
+  # record the threading request so configure_model can emit thread-safe
+  # families. Every caller runs local_brms_threads(dots) first, which sets
+  # brms.threads for the duration of its own frame, so the option is the
+  # effective threading spec here (default_prior() sets no threads and
+  # correctly falls back to the global option).
+  attr(model, "threads") <- uses_threading(getOption("brms.threads", NULL))
+
   config_args <- configure_model(model, data, formula)
   prior <- configure_prior(model, data, config_args$formula, prior)
   if (init) {
