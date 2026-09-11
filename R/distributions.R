@@ -1148,6 +1148,17 @@ log_diff_exp <- function(a, b) {
   out
 }
 
+# count * log_prob, treating a zero count as contributing nothing even when the
+# log probability is -Inf. The R counterpart of the `if (y > 0)` guards Stan
+# likelihoods use to keep 0 * -Inf from becoming NaN. Both arguments are
+# recycled first because ifelse() returns the length of its test, which would
+# otherwise collapse a vector of posterior draws to a scalar count's length.
+times_nonzero <- function(count, log_prob) {
+  n <- max(length(count), length(log_prob))
+  count <- rep_len(count, n)
+  ifelse(count == 0, 0, count * rep_len(log_prob, n))
+}
+
 .pwald <- function(rt, drift, bound, s, lower.tail = TRUE, log.p = TRUE) {
   z1 <- (drift * rt - bound) / (s * sqrt(rt))
   z2 <- -(drift * rt + bound) / (s * sqrt(rt))
@@ -2923,4 +2934,1549 @@ validate_rdm_parameters <- function(drift, gap, ndt, s, sp) {
   }
 
   if (log.p) log_p else exp(log_p)
+}
+
+############################################################################# !
+# SIGNAL DETECTION THEORY (SDT) — SHARED NUMERICS                        ####
+############################################################################# !
+
+# SDT distribution registry: single source of truth for all CDF/quantile logic
+# Each entry: cdf, qf (quantile function), pdf (density, the derivative of cdf),
+# lcdf/lccdf (log CDF and log complementary CDF), and qf_label (axis label for
+# the inverse-CDF transformed ROC). The lcdf/lccdf entries mirror the Stan
+# dispatchers in inst/stan_chunks/sdt_dist_funs.stan branch for branch, so the
+# two implementations can be read side by side.
+#
+# The list position defines the integer dist_type code passed to Stan --
+# reordering entries changes the R <-> Stan contract.
+#
+# gumbel_min / gumbel_max follow the extreme-value convention: gumbel_min is
+# the smallest-extreme-value (cloglog) distribution, gumbel_max the largest
+# (loglog, i.e. evd::pgumbel). Taking the max of gumbel_max variates is what
+# yields the m-AFC softmax; the ranking Gamma-ratio kernel is the gumbel_min
+# result. Swapping these labels silently fits the mirror model.
+.sdt_dists <- list(
+  normal = list(
+    cdf = pnorm,
+    qf = qnorm,
+    pdf = dnorm,
+    lcdf = function(x) pnorm(x, log.p = TRUE),
+    lccdf = function(x) pnorm(x, lower.tail = FALSE, log.p = TRUE),
+    qf_label = "z"
+  ),
+  gumbel_min = list(
+    cdf = function(x) 1 - exp(-exp(x)),
+    qf = function(p) log(-log(1 - p)),
+    pdf = function(x) exp(x - exp(x)),
+    lcdf = function(x) log1m_exp(-exp(x)),
+    lccdf = function(x) -exp(x),
+    qf_label = "cloglog"
+  ),
+  gumbel_max = list(
+    cdf = function(x) exp(-exp(-x)),
+    qf = function(p) -log(-log(p)),
+    pdf = function(x) exp(-x - exp(-x)),
+    lcdf = function(x) -exp(-x),
+    lccdf = function(x) log1m_exp(-exp(-x)),
+    qf_label = "loglog"
+  ),
+  logistic = list(
+    cdf = plogis,
+    qf = qlogis,
+    pdf = dlogis,
+    lcdf = function(x) plogis(x, log.p = TRUE),
+    lccdf = function(x) plogis(x, lower.tail = FALSE, log.p = TRUE),
+    qf_label = "logit"
+  )
+)
+
+# Internal CDF helpers for SDT distributions. All vectorized over eta.
+# Prefer the log-scale pair inside likelihoods: the probability scale
+# underflows to 0 or 1 in the tails, where Stan stays finite.
+.sdt_cdf <- function(eta, dist) {
+  .sdt_dists[[dist]]$cdf(eta)
+}
+
+.sdt_log_cdf <- function(eta, dist) {
+  .sdt_dists[[dist]]$lcdf(eta)
+}
+
+.sdt_log_ccdf <- function(eta, dist) {
+  .sdt_dists[[dist]]$lccdf(eta)
+}
+
+
+# Probability of responding "old"/"signal" under the SDT decision rule: the
+# evidence exceeds the criterion. `dist` names the distribution of the evidence
+# itself, so this is its survival function; .sdt_eta() returns the distance from
+# the distribution to the criterion, hence the sign flip. For symmetric
+# distributions S(-eta) == F(eta) and the flip is invisible, which is why it
+# only bites for the extreme-value distributions.
+.sdt_log_p_old <- function(eta, dist) {
+  .sdt_log_ccdf(-eta, dist)
+}
+
+.sdt_log_p_new <- function(eta, dist) {
+  .sdt_log_cdf(-eta, dist)
+}
+
+
+# Internal: root-mean-square of the noise and signal scales, in noise units.
+# Sensitivity is reported as d_a = separation / this factor, which weights the
+# two distributions equally instead of privileging the noise distribution. The
+# factor is 1 whenever sdratio is 1, so everything below is a no-op for an
+# equal-variance fit. sdratio arrives on the natural scale (the model uses a log
+# link, so brms and get_dpar() have already applied the inverse link).
+.sdt_rms_scale <- function(sdratio) {
+  sqrt((1 + sdratio^2) / 2)
+}
+
+
+# Internal: compute SDT decision variable (eta)
+# Shared by density, random generation, and log_lik across versions
+# `d` is the balanced sensitivity index d_a; the separation between the
+# distributions in noise units is d * .sdt_rms_scale(sdratio), which is d itself
+# for EV-SDT (sdratio = 1). The criterion is NOT rescaled: it stays on the
+# noise-standardized axis, so eta is unchanged for any equal-variance fit.
+# All arguments are vectorized (recycled to common length)
+.sdt_eta <- function(d, criterion, stimulus, sdratio = 1) {
+  shift <- d * .sdt_rms_scale(sdratio) / 2 * (2 * stimulus - 1)
+  # sdratio^(stimulus == 1) scales the signal by sdratio and the noise by 1,
+  # broadcasting whether stimulus is a per-observation vector (likelihood) or a
+  # scalar with sdratio a vector of draws (ROC points) -- unlike ifelse(), whose
+  # result length follows the scalar condition and would drop all but sdratio[1].
+  scale <- sdratio^(stimulus == 1)
+  (shift - criterion) / scale
+}
+
+
+.validate_sdt_rates <- function(hit_rate, fa_rate) {
+  stopif(anyNA(hit_rate) || anyNA(fa_rate),
+         "hit_rate and fa_rate must not contain missing values")
+  stopif(any(hit_rate <= 0 | hit_rate >= 1),
+         "hit_rate must be between 0 and 1 (exclusive)")
+  stopif(any(fa_rate <= 0 | fa_rate >= 1),
+         "fa_rate must be between 0 and 1 (exclusive)")
+}
+
+
+#' @title Utility functions for Signal Detection Theory
+#'
+#' @description Compute sensitivity and criterion from hit and false alarm
+#'   rates for different SDT distribution families. A single (hit, false alarm)
+#'   pair cannot identify the signal-to-noise SD ratio, so both quantities are
+#'   the equal-variance values; see [sdt_yn()] for the unequal-variance
+#'   model.
+#'
+#' @name SDTdist
+#'
+#' @param hit_rate Numeric. Proportion of hits (P("old" | signal)).
+#' @param fa_rate Numeric. Proportion of false alarms (P("old" | noise)).
+#' @param dist Character. The distribution assumed for the latent evidence,
+#'   given here by its cumulative distribution function:
+#'   \itemize{
+#'     \item "normal" (default): Gaussian, \eqn{\Phi(x)}
+#'     \item "gumbel_min": smallest extreme value, \eqn{1 - \exp(-\exp(x))}
+#'       (the complementary log-log distribution)
+#'     \item "gumbel_max": largest extreme value, \eqn{\exp(-\exp(-x))}
+#'       (the log-log distribution, as in \code{evd::pgumbel})
+#'     \item "logistic": \eqn{1 / (1 + \exp(-x))}
+#'   }
+#'
+#' @references
+#' Green, D. M., & Swets, J. A. (1966). \emph{Signal detection theory and
+#'   psychophysics}. Wiley.
+#'
+#' @keywords distribution
+NULL
+
+
+#' @rdname SDTdist
+#' @return `sdt_d` returns the distance between the signal and noise
+#'   distributions on the latent evidence axis, obtained by inverting the
+#'   decision rule "respond old when the evidence exceeds the criterion":
+#'   \eqn{Q(1 - FA) - Q(1 - H)}, where \eqn{Q} is the quantile function of
+#'   `dist`. For `dist = "normal"` this reduces to the familiar
+#'   \eqn{d' = \Phi^{-1}(H) - \Phi^{-1}(FA)}. Because one operating point implies
+#'   equal variance, this matches the `d` parameter of [sdt_yn()] whenever
+#'   `sdratio` is at its default.
+#' @export
+#' @examples
+#' # Compute d from hit and false alarm rates (Gaussian SDT)
+#' sdt_d(hit_rate = 0.8, fa_rate = 0.2, dist = "normal")
+#'
+#' # The extreme-value analogue
+#' sdt_d(hit_rate = 0.75, fa_rate = 0.25, dist = "gumbel_min")
+sdt_d <- function(hit_rate, fa_rate,
+                  dist = c("normal", "gumbel_min", "gumbel_max",
+                           "logistic")) {
+  dist <- match.arg(dist)
+  .validate_sdt_rates(hit_rate, fa_rate)
+  qf <- .sdt_dists[[dist]]$qf
+  qf(1 - fa_rate) - qf(1 - hit_rate)
+}
+
+
+#' @rdname SDTdist
+#' @return `sdt_criterion` returns the criterion (response bias) on the
+#'   centred, noise-standardized evidence axis used by [sdt_yn()], where the
+#'   noise and signal distributions sit at -d'/2 and +d'/2:
+#'   \eqn{(Q(1 - FA) + Q(1 - H)) / 2}. For `dist = "normal"` this reduces to
+#'   the familiar \eqn{-(\Phi^{-1}(H) + \Phi^{-1}(FA)) / 2}.
+#' @export
+#' @examples
+#' # Compute criterion from hit and false alarm rates
+#' sdt_criterion(hit_rate = 0.8, fa_rate = 0.2, dist = "normal")
+sdt_criterion <- function(hit_rate, fa_rate,
+                          dist = c("normal", "gumbel_min", "gumbel_max",
+                                   "logistic")) {
+  dist <- match.arg(dist)
+  .validate_sdt_rates(hit_rate, fa_rate)
+  qf <- .sdt_dists[[dist]]$qf
+  (qf(1 - fa_rate) + qf(1 - hit_rate)) / 2
+}
+
+
+############################################################################# !
+# BINARY SDT DISTRIBUTION FUNCTIONS                                       ####
+############################################################################# !
+
+#' @title Distribution functions for Yes/No SDT
+#'
+#' @description Density and random generation for the yes/no signal detection
+#'   theory model, where the response is the number of "old"/"signal" responses
+#'   out of a fixed number of trials (a binomial likelihood).
+#'
+#' @name sdt_yn_dist
+#'
+#' @param n_old Integer vector. Number of "old"/"signal" responses.
+#' @param n_trials Integer vector. Total number of trials per cell.
+#' @param stimulus Integer vector (0/1). Stimulus type: 0 = noise, 1 = signal.
+#' @param d Numeric. Sensitivity: the balanced discriminability index
+#'   \eqn{d_a}, which equals \eqn{d'} when `sdratio` is 1. The separation
+#'   between the distributions in noise units is `d * sqrt((1 + sdratio^2) / 2)`.
+#' @param criterion Numeric. Response bias (decision boundary location), on the
+#'   noise-standardized axis.
+#' @param sdratio Numeric. Ratio of signal to noise standard deviations
+#'   (default 1, i.e., equal variance). Must be positive. Note that this is the
+#'   natural scale: the `sdratio` parameter of [sdt_yn()] is sampled on the log
+#'   scale, so it corresponds to `log(sdratio)` here.
+#' @inheritParams SDTdist
+#' @param log Logical. If `TRUE`, returns log-density (default `FALSE`).
+#' @param n Integer. Number of observations to generate. `n_trials`,
+#'   `stimulus`, and the model parameters are recycled to this length.
+#'
+#' @return `dsdt_yn` returns the (log-)density (binomial probability).
+#'   `rsdt_yn` returns an integer vector with the number of "old"/"signal"
+#'   responses per observation.
+#'
+#' @references
+#' Green, D. M., & Swets, J. A. (1966). \emph{Signal detection theory and
+#'   psychophysics}. Wiley.
+#'
+#' @keywords distribution
+#' @export
+#' @examples
+#' # Density of yes/no SDT data
+#' dsdt_yn(n_old = 80, n_trials = 100, stimulus = 1,
+#'         d = 1.5, criterion = 0.2)
+#'
+#' # Vectorized over observations
+#' dsdt_yn(n_old = c(30, 80), n_trials = c(100, 100),
+#'         stimulus = c(0, 1), d = 1.5, criterion = 0.2,
+#'         log = TRUE)
+dsdt_yn <- function(n_old, n_trials, stimulus, d, criterion,
+                    sdratio = 1,
+                    dist = c("normal", "gumbel_min", "gumbel_max", "logistic"),
+                    log = FALSE) {
+  dist <- match.arg(dist)
+  stopif(any(n_old < 0), "n_old must be non-negative")
+  stopif(any(n_trials < 1), "n_trials must be positive")
+  stopif(any(n_old > n_trials), "n_old must not exceed n_trials")
+  stopif(any(!stimulus %in% c(0L, 1L)),
+         "stimulus must be 0 (noise) or 1 (signal)")
+  stopif(any(sdratio <= 0), "sdratio must be positive")
+
+  eta <- .sdt_eta(d, criterion, stimulus, sdratio)
+  # assembled on the log scale to match sdt_yn_lpmf: the probability scale
+  # underflows to 0 or 1 in the tails, which would return -Inf here while Stan
+  # stays finite, silently poisoning log_lik() and loo()
+  out <- lchoose(n_trials, n_old) +
+    times_nonzero(n_old, .sdt_log_p_old(eta, dist)) +
+    times_nonzero(n_trials - n_old, .sdt_log_p_new(eta, dist))
+  if (log) out else exp(out)
+}
+
+
+#' @rdname sdt_yn_dist
+#' @export
+#' @examples
+#' # Generate yes/no SDT data for a design
+#' dat <- expand.grid(id = 1:20, stimulus = c(0L, 1L))
+#' dat$n_trials <- 100L
+#' dat$n_old <- rsdt_yn(nrow(dat), dat$n_trials, dat$stimulus,
+#'                      d = 1.5, criterion = 0.2)
+#' head(dat)
+rsdt_yn <- function(n, n_trials, stimulus, d, criterion,
+                    sdratio = 1,
+                    dist = c("normal", "gumbel_min", "gumbel_max", "logistic")) {
+  dist <- match.arg(dist)
+  stopif(length(n) != 1 || n < 1, "n must be a single positive integer")
+  stopif(any(n_trials < 1), "n_trials must be positive")
+  stopif(any(!stimulus %in% c(0L, 1L)),
+         "stimulus must be 0 (noise) or 1 (signal)")
+  stopif(any(sdratio <= 0), "sdratio must be positive")
+
+  eta <- .sdt_eta(d, criterion, stimulus, sdratio)
+  stats::rbinom(n, n_trials, exp(.sdt_log_p_old(eta, dist)))
+}
+
+
+############################################################################# !
+# M-AFC SDT DISTRIBUTION FUNCTIONS                                        ####
+############################################################################# !
+
+# Quadrature tables for .mafc_pc_r, mirroring the Stan tables in
+# inst/stan_chunks/sdt_mafc_funs.stan: 40-point Gauss-Hermite (normal) and
+# 64-point Gauss-Legendre on [0, 1] (logistic)
+.mafc_gh_nodes <- c(
+  -1.14533778415487379e+01, -1.04815605346742640e+01, -9.67355636693402765e+00, -8.94950454385556249e+00,
+  -8.27894062365948535e+00, -7.64616376454146440e+00, -7.04173840645382576e+00, -6.45942337758375906e+00,
+  -5.89480567537201416e+00, -5.34460544572008622e+00, -4.80628719209386723e+00, -4.27782615636274777e+00,
+  -3.75755977616898207e+00, -3.24408873299986844e+00, -2.73620834046542960e+00, -2.23285921863486791e+00,
+  -1.73309059063171489e+00, -1.23603200479915287e+00, -7.40870725285924792e-01, -2.46832896022723958e-01,
+   2.46832896022727510e-01,  7.40870725285931897e-01,  1.23603200479916175e+00,  1.73309059063172377e+00,
+   2.23285921863487502e+00,  2.73620834046543315e+00,  3.24408873299987022e+00,  3.75755977616898384e+00,
+   4.27782615636274954e+00,  4.80628719209387523e+00,  5.34460544572008622e+00,  5.89480567537201683e+00,
+   6.45942337758376706e+00,  7.04173840645382842e+00,  7.64616376454145907e+00,  8.27894062365947647e+00,
+   8.94950454385555538e+00,  9.67355636693403120e+00,  1.04815605346742657e+01,  1.14533778415487308e+01
+)
+.mafc_gh_weights <- c(
+   1.46183987386930516e-29,  4.82046794020072741e-25,  1.44860943155167746e-21,  1.12227520682703716e-18,
+   3.38985344324777725e-16,  4.96808852919722085e-14,  4.03763858169491567e-12,  1.98911852602780986e-10,
+   6.32589718854883025e-09,  1.36034242157482606e-07,  2.04889743608149897e-06,  2.22117714324753619e-05,
+   1.77072928799239520e-04,  1.05587901690180051e-03,  4.77354488182319455e-03,  1.65378441425691192e-02,
+   4.42745552022761890e-02,  9.21765791700618065e-02,  1.49921111763569481e-01,  1.91059009661991935e-01,
+   1.91059009661987633e-01,  1.49921111763571979e-01,  9.21765791700600856e-02,  4.42745552022768551e-02,
+   1.65378441425699553e-02,  4.77354488182340705e-03,  1.05587901690182349e-03,  1.77072928799244128e-04,
+   2.22117714324759446e-05,  2.04889743608150575e-06,  1.36034242157490811e-07,  6.32589718854897914e-09,
+   1.98911852602780831e-10,  4.03763858169524929e-12,  4.96808852919782859e-14,  3.38985344324820570e-16,
+   1.12227520682709321e-18,  1.44860943155158925e-21,  4.82046794020079904e-25,  1.46183987386941726e-29
+)
+.mafc_gl_nodes <- c(
+  3.47479132114081324e-04, 1.82994161402261213e-03, 4.49331426162824510e-03, 8.33187305768723352e-03,
+  1.33365861050445123e-02, 1.94956001739736706e-02, 2.67943125707985619e-02, 3.52154139340299377e-02,
+  4.47389314607484767e-02, 5.53422770024430966e-02, 6.70003009229536151e-02, 7.96853518737098421e-02,
+  9.33673424386013417e-02, 1.08013820528329307e-01, 1.23590046369734252e-01, 1.40059074914194670e-01,
+  1.57381843472883531e-01, 1.75517264372671455e-01, 1.94422322413803195e-01, 2.14052176898682944e-01,
+  2.34360267990052940e-01, 2.55298427146473550e-01, 2.76816991373267984e-01, 2.98864921018004326e-01,
+  3.21389920831166132e-01, 3.44338564004894487e-01, 3.67656418895616288e-01, 3.91288178129996389e-01,
+  4.15177789788003682e-01, 4.39268590351939658e-01, 4.63503439106100479e-01, 4.87824853668287650e-01,
+  5.12175146331712128e-01, 5.36496560893899632e-01, 5.60731409648060231e-01, 5.84822210211996207e-01,
+  6.08711821870003611e-01, 6.32343581104383823e-01, 6.55661435995105624e-01, 6.78610079168834091e-01,
+  7.01135078981995896e-01, 7.23183008626732016e-01, 7.44701572853526450e-01, 7.65639732009947283e-01,
+  7.85947823101317056e-01, 8.05577677586196583e-01, 8.24482735627328656e-01, 8.42618156527116580e-01,
+  8.59940925085805441e-01, 8.76409953630265970e-01, 8.91986179471670804e-01, 9.06632657561398769e-01,
+  9.20314648126290269e-01, 9.32999699077046385e-01, 9.44657722997557014e-01, 9.55261068539251412e-01,
+  9.64784586065969840e-01, 9.73205687429201438e-01, 9.80504399826026884e-01, 9.86663413894955488e-01,
+  9.91668126942312989e-01, 9.95506685738372088e-01, 9.98170058385977610e-01, 9.99652520867886141e-01
+)
+.mafc_gl_weights <- c(
+  8.91640360848292403e-04, 2.07351663028077990e-03, 3.25222898448934228e-03, 4.42337991318164214e-03,
+  5.58406973006490056e-03, 6.73152394835961187e-03, 7.86301523801327153e-03, 8.97585788784879823e-03,
+  1.00674115767644488e-02, 1.11350869041918748e-02, 1.21763512843553277e-02, 1.31887348575272928e-02,
+  1.41698363071303297e-02, 1.51173285362008816e-02, 1.60289641774256156e-02, 1.69025809185709350e-02,
+  1.77361066284417446e-02, 1.85275642701207242e-02, 1.92750765893085693e-02, 1.99768705663597619e-02,
+  2.06312816213114793e-02, 2.12367575618269550e-02, 2.17918622646615483e-02, 2.22952790818779396e-02,
+  2.27458139637090571e-02, 2.31423982906572012e-02, 2.34840914081049928e-02, 2.37700828574146442e-02,
+  2.39996942982292662e-02, 2.41723811174017686e-02, 2.42877337207512492e-02, 2.43454785045694837e-02,
+  2.43454785045695184e-02, 2.42877337207515927e-02, 2.41723811174016194e-02, 2.39996942982290164e-02,
+  2.37700828574152270e-02, 2.34840914081047535e-02, 2.31423982906576141e-02, 2.27458139637086477e-02,
+  2.22952790818782449e-02, 2.17918622646617877e-02, 2.12367575618269445e-02, 2.06312816213118297e-02,
+  1.99768705663600533e-02, 1.92750765893081426e-02, 1.85275642701202004e-02, 1.77361066284411686e-02,
+  1.69025809185707407e-02, 1.60289641774257301e-02, 1.51173285362012598e-02, 1.41698363071297347e-02,
+  1.31887348575274056e-02, 1.21763512843555601e-02, 1.11350869041916285e-02, 1.00674115767651357e-02,
+  8.97585788784880864e-03, 7.86301523801245968e-03, 6.73152394835926579e-03, 5.58406973006549817e-03,
+  4.42337991318194831e-03, 3.25222898448917618e-03, 2.07351663028124350e-03, 8.91640360848207835e-04
+)
+
+# R-side probability correct for m-AFC, mirroring the Stan mafc_pc function.
+# Taking the max of gumbel_max variates is what yields the softmax, so that is
+# the branch with the closed form; gumbel_min gives the closed-form Gamma ratio.
+# normal uses 40-point Gauss-Hermite quadrature (closed form Phi(d'/sqrt(2))
+# at m = 2), logistic uses 64-point Gauss-Legendre on the probability scale.
+# Vectorized over d and m (recycled to a common length). The rep(each =)
+# factor aligns the per-observation exponent m - 1 with the column-major
+# layout of the nodes-by-observations matrix from outer().
+.mafc_pc_r <- function(d, m, dist = "normal") {
+  if (dist == "gumbel_max") {
+    return(1 / (1 + (m - 1) * exp(-d)))
+  }
+  if (dist == "gumbel_min") {
+    return(exp(lgamma(1 + exp(-d)) + lgamma(m) - lgamma(m + exp(-d))))
+  }
+
+  n <- max(length(d), length(m))
+  d <- rep_len(d, n)
+  m <- rep_len(m, n)
+
+  if (dist == "normal") {
+    out <- stats::pnorm(d / sqrt(2))
+    quad <- m != 2L
+    if (any(quad)) {
+      log_cdf <- stats::pnorm(outer(.mafc_gh_nodes, d[quad], "+"),
+                              log.p = TRUE)
+      log_terms <- log(.mafc_gh_weights) +
+        log_cdf * rep(m[quad] - 1, each = length(.mafc_gh_nodes))
+      out[quad] <- exp(matrixStats::colLogSumExps(log_terms))
+    }
+    return(out)
+  }
+
+  cdf_mat <- .sdt_dists[[dist]]$cdf(
+    outer(.sdt_dists[[dist]]$qf(.mafc_gl_nodes), d, "+")
+  )
+  colSums(.mafc_gl_weights * cdf_mat^rep(m - 1, each = length(.mafc_gl_nodes)))
+}
+
+
+# Category probabilities from thresholds: F(thresholds) differenced into K
+# interval masses. `d` is d_a, so the separation in noise units is
+# d * .sdt_rms_scale(sdratio); the thresholds are NOT rescaled, they stay on the
+# noise-standardized axis. sdratio is the signal/noise SD ratio on the natural
+# scale, and the unequal-variance scaling of signal trials lives here alone (the
+# Stan counterpart is sdt_rating_logmu_cat). Vectorized over observations:
+# thresholds may be an n-by-(K-1) matrix (or a vector, recycled across rows)
+# and d/sdratio/stimulus vectors. Returns an n-by-K matrix, or a length-K
+# vector when all inputs describe a single observation.
+.sdt_category_probs <- function(thresholds, d, sdratio, stimulus, dist) {
+  thr <- rbind(thresholds)
+  dimnames(thr) <- NULL
+  n <- max(nrow(thr), length(d), length(sdratio), length(stimulus))
+  if (nrow(thr) != n) thr <- thr[rep_len(seq_len(nrow(thr)), n), , drop = FALSE]
+  stimulus <- rep_len(stimulus, n)
+  sdratio <- rep_len(sdratio, n)
+
+  shift <- rep_len(d, n) * .sdt_rms_scale(sdratio) / 2 * (2 * stimulus - 1)
+  scale <- ifelse(stimulus == 1, sdratio, 1)
+  cum_p <- .sdt_cdf((thr - shift) / scale, dist)
+
+  probs <- cbind(cum_p, 1) - cbind(0, cum_p)
+  probs <- pmax(probs, .Machine$double.eps)
+  probs <- probs / rowSums(probs)
+  if (n == 1L && !is.matrix(thresholds)) probs[1L, ] else probs
+}
+
+
+# Dual-process category probabilities (Yonelinas, 1994): recollection adds mass
+# to the most-confident category -- old items recollected as old (Ro) load the
+# top category, new items recall-rejected (Rn) load the bottom one -- on top of
+# the familiarity SDT probabilities. Ro/Rn are probabilities here; the model
+# entry points map inv_logit(linear) before calling, and fix them near 0 to
+# recover standard SDT. `d` is the familiarity distributions' d_a: recollection
+# is a separate threshold process, so the d_a scaling belongs to the familiarity
+# SDT process alone and is applied by .sdt_category_probs() below.
+# Vectorized over observations like .sdt_category_probs:
+# thresholds may be an n-by-(K-1) matrix and the parameters vectors.
+.sdt_dpsdt_category_probs <- function(thresholds, d, sdratio, stimulus,
+                                      dist, Ro, Rn) {
+  probs <- rbind(.sdt_category_probs(thresholds, d, sdratio, stimulus,
+                                     dist))
+  n <- nrow(probs)
+  K <- ncol(probs)
+  stimulus <- rep_len(stimulus, n)
+
+  rec    <- ifelse(stimulus == 1, rep_len(Ro, n), rep_len(Rn, n))
+  loaded <- cbind(seq_len(n), ifelse(stimulus == 1, K, 1L))
+  probs <- (1 - rec) * probs
+  probs[loaded] <- probs[loaded] + rec
+
+  probs <- pmax(probs, .Machine$double.eps)
+  probs <- probs / rowSums(probs)
+  if (n == 1L && !is.matrix(thresholds)) probs[1L, ] else probs
+}
+
+
+# Meta-d' category probabilities (Maniscalco & Lau, 2012): confidence thresholds
+# are read off the metacognitive sensitivity metad, then each side of the central
+# criterion is rescaled so the summed "old"/"new" mass still matches what the
+# type-1 sensitivity d implies. mid uses the Stan central-threshold index so the
+# R-side prediction reproduces the likelihood for odd K. Both d and metad are
+# d_a indices, and .sdt_rms_scale() converts both to noise-SD units: a shared
+# factor leaves the M-ratio metad/d unchanged and keeps the metad = d reduction
+# to standard rating SDT exact under unequal variance. Vectorized over
+# observations like .sdt_category_probs.
+.sdt_metad_category_probs <- function(thresholds, d, metad, stimulus,
+                                      sdratio, dist) {
+  thr <- rbind(thresholds)
+  dimnames(thr) <- NULL
+  n <- max(nrow(thr), length(d), length(metad), length(sdratio),
+           length(stimulus))
+  if (nrow(thr) != n) thr <- thr[rep_len(seq_len(nrow(thr)), n), , drop = FALSE]
+  K <- ncol(thr) + 1L
+  mid <- (K - 1L) %/% 2L + 1L
+  stimulus <- rep_len(stimulus, n)
+  sdratio <- rep_len(sdratio, n)
+
+  rms <- .sdt_rms_scale(sdratio)
+  d_shift <- rep_len(d, n) * rms / 2 * (2 * stimulus - 1)
+  metad_shift <- rep_len(metad, n) * rms / 2 * (2 * stimulus - 1)
+  scale <- ifelse(stimulus == 1, sdratio, 1)
+
+  cum_p_metad <- .sdt_cdf((thr - metad_shift) / scale, dist)
+  raw_probs <- cbind(cum_p_metad, 1) - cbind(0, cum_p_metad)
+
+  crit <- thr[, mid]
+  cdf_d <- .sdt_cdf((crit - d_shift) / scale, dist)
+  cdf_metad <- .sdt_cdf((crit - metad_shift) / scale, dist)
+  norm <- cbind(matrix(cdf_d / cdf_metad, n, mid),
+                matrix((1 - cdf_d) / (1 - cdf_metad), n, K - mid))
+
+  probs <- pmax(raw_probs * norm, .Machine$double.eps)
+  probs <- probs / rowSums(probs)
+  if (n == 1L && !is.matrix(thresholds)) probs[1L, ] else probs
+}
+
+
+# Assemble ordered thresholds from per-draw interval widths anchored at the
+# middle threshold: inc[, j] is the width of the interval between threshold j
+# and threshold j + 1. Returns an n-by-K1 matrix.
+.sdt_assemble_thresholds <- function(criterion, inc, mid, K1) {
+  thr <- matrix(0, length(criterion), K1)
+  thr[, mid] <- criterion
+  if (mid < K1) {
+    thr[, (mid + 1L):K1] <- criterion +
+      matrixStats::rowCumsums(inc[, mid:(K1 - 1L), drop = FALSE])
+  }
+  if (mid > 1L) {
+    thr[, (mid - 1L):1L] <- criterion -
+      matrixStats::rowCumsums(inc[, (mid - 1L):1L, drop = FALSE])
+  }
+  thr
+}
+
+# Build K-1 ordered thresholds from criterion plus a parameterization-specific
+# canonical spread. parsimonious/equidistant use exp(spacing) steps; the log_*
+# and softmax types place thresholds from positive distance/ratio deltas so the
+# ordering is guaranteed. Vectorized over draws: criterion/spacing may be
+# vectors and deltas an n-by-nd matrix (a vector describes a single draw).
+# Returns an n-by-(K-1) matrix, or a length-(K-1) vector for a single draw.
+# The middle index must match the Stan builders in sdt_rating_funs.stan
+# ((K_full - 1) %/% 2 + 1) so R-side prediction reproduces the likelihood for
+# odd K; identical for even K.
+.sdt_make_thresholds <- function(criterion, n_ratings, threshold_type,
+                                 spacing = NULL, deltas = NULL) {
+  K1 <- n_ratings - 1L
+  mid <- (n_ratings - 1L) %/% 2L + 1L
+
+  n <- max(length(criterion), length(spacing),
+           if (is.matrix(deltas)) nrow(deltas) else 0L)
+  criterion <- rep_len(criterion, n)
+  if (!is.null(spacing)) spacing <- rep_len(spacing, n)
+  if (!is.null(deltas)) {
+    if (!is.matrix(deltas)) deltas <- matrix(deltas, n, length(deltas),
+                                             byrow = TRUE)
+    if (nrow(deltas) != n) {
+      deltas <- deltas[rep_len(seq_len(nrow(deltas)), n), , drop = FALSE]
+    }
+  }
+
+  if (threshold_type %in% c("equidistant", "parsimonious")) {
+    stopif(is.null(spacing), "spacing is required for {threshold_type} thresholds")
+    canonical <- if (threshold_type == "equidistant") {
+      seq_len(K1) - mid
+    } else {
+      log(seq_len(K1) / (n_ratings - seq_len(K1)))
+    }
+    thr <- criterion + exp(spacing) %o% canonical
+  } else if (threshold_type == "softmax") {
+    stopif(is.null(spacing), "spacing is required for softmax thresholds")
+    n_deltas <- max(0L, n_ratings - 3L)
+    if (n_deltas > 0L) {
+      stopif(is.null(deltas), "deltas is required for softmax thresholds")
+      stopif(ncol(deltas) != n_deltas,
+             "deltas must have length n_ratings - 3 = {n_deltas}")
+    } else {
+      deltas <- matrix(0, n, 0L)
+    }
+
+    expl <- cbind(exp(deltas), 1)
+    inc <- expl / rowSums(expl) * (n_ratings - 2L) * exp(spacing)
+    thr <- .sdt_assemble_thresholds(criterion, inc, mid, K1)
+  } else if (threshold_type == "log_ratio") {
+    stopif(is.null(deltas), "deltas is required for log_ratio thresholds")
+    n_deltas <- n_ratings - 2L
+    stopif(ncol(deltas) != n_deltas,
+           "deltas must have length n_ratings - 2 = {n_deltas}")
+    stopif(n_ratings < 4L, "log_ratio thresholds require n_ratings >= 4")
+
+    # interval mid is the anchor spread; intervals above scale by it, the
+    # first interval below sets the below spread, and further intervals below
+    # scale by that (Paulewicz & Blaut, 2020)
+    inc <- exp(deltas)
+    spread_above <- inc[, mid]
+    if (mid + 1L <= K1 - 1L) {
+      inc[, (mid + 1L):(K1 - 1L)] <-
+        inc[, (mid + 1L):(K1 - 1L), drop = FALSE] * spread_above
+    }
+    if (mid > 1L) {
+      spread_below <- inc[, mid - 1L] * spread_above
+      inc[, mid - 1L] <- spread_below
+      if (mid - 2L >= 1L) {
+        inc[, 1L:(mid - 2L)] <- inc[, 1L:(mid - 2L), drop = FALSE] * spread_below
+      }
+    }
+    thr <- .sdt_assemble_thresholds(criterion, inc, mid, K1)
+  } else {
+    stopif(is.null(deltas), "deltas is required for log_distance thresholds")
+    n_deltas <- n_ratings - 2L
+    stopif(ncol(deltas) != n_deltas,
+           "deltas must have length n_ratings - 2 = {n_deltas}")
+
+    thr <- .sdt_assemble_thresholds(criterion, exp(deltas), mid, K1)
+  }
+
+  if (n == 1L) thr[1L, ] else thr
+}
+
+
+#' @title Distribution functions for Confidence Rating SDT
+#'
+#' @description Density and random generation for confidence rating signal
+#'   detection theory models. The response is a vector of counts across K
+#'   ordered rating categories (multinomial likelihood).
+#'
+#' @name sdt_rating_dist
+#'
+#' @param counts Integer matrix with one row per observation and one column
+#'   per rating category, ordered from "definitely noise" (1) to "definitely
+#'   signal" (K), or a vector for a single observation.
+#' @param stimulus Integer vector (0/1). Stimulus type: 0 = noise, 1 = signal.
+#' @param d Numeric vector. Sensitivity: the balanced discriminability index
+#'   \eqn{d_a}, which equals \eqn{d'} when `sdratio` is 1. The separation
+#'   between the distributions in noise units is `d * sqrt((1 + sdratio^2) / 2)`.
+#' @param thresholds Numeric vector of length K-1 with the ordered decision
+#'   thresholds, or an n-by-(K-1) matrix with one row per observation. The
+#'   thresholds are on the noise-standardized axis and are not rescaled by
+#'   `sdratio`.
+#' @param sdratio Numeric vector. Ratio of signal to noise standard deviations
+#'   (default 1, i.e., equal variance). Must be positive. Note that this is the
+#'   natural scale: the `sdratio` parameter of [sdt_rating()] is sampled on the
+#'   log scale, so it corresponds to `log(sdratio)` here.
+#' @param dist Character. Noise distribution: "normal" (default), "logistic",
+#'   "gumbel_min", or "gumbel_max".
+#' @param log Logical. If `TRUE`, returns log-density (default `FALSE`).
+#' @param n Integer. Number of observations to generate. `n_trials`,
+#'   `stimulus`, `thresholds`, and the model parameters are recycled to this
+#'   length.
+#' @param n_trials Integer vector. Number of trials per observation.
+#'
+#' @return `dsdt_rating` returns the (log-)density (multinomial probability).
+#'   `rsdt_rating` returns an integer matrix with one row per observation and
+#'   one rating-count column per category (`r1` ... `rK`).
+#'
+#' @references
+#' Green, D. M., & Swets, J. A. (1966). \emph{Signal detection theory and
+#'   psychophysics}. Wiley.
+#'
+#' Selker, R., van den Bergh, D., Criss, A. H., & Wagenmakers, E.-J. (2019).
+#'   Parsimonious estimation of signal detection models from confidence ratings.
+#'   \emph{Behavior Research Methods}, \emph{51}(5), 1953--1967.
+#'   \doi{10.3758/s13428-019-01231-3}
+#'
+#' @keywords distribution
+#' @export
+#' @examples
+#' # Density for a single observation (K=4)
+#' dsdt_rating(counts = c(5, 15, 25, 55), stimulus = 1,
+#'             d = 1.5, thresholds = c(-0.5, 0.0, 0.5))
+dsdt_rating <- function(counts, stimulus, d, thresholds,
+                        sdratio = 1,
+                        dist = c("normal", "gumbel_min", "gumbel_max",
+                                 "logistic"),
+                        log = FALSE) {
+  dist <- match.arg(dist)
+  stopif(any(sdratio <= 0), "sdratio must be positive")
+  counts <- rbind(counts)
+  dimnames(counts) <- NULL
+  K <- ncol(counts)
+  thr <- rbind(thresholds)
+  stopif(ncol(thr) != K - 1,
+         "thresholds must have length K - 1 = {K - 1}")
+  stopif(any(counts < 0), "counts must be non-negative")
+
+  n <- max(nrow(counts), length(d), length(sdratio), length(stimulus))
+  if (nrow(counts) != n) {
+    counts <- counts[rep_len(seq_len(nrow(counts)), n), , drop = FALSE]
+  }
+  stimulus <- rep_len(stimulus, n)
+  stopif(any(!stimulus %in% c(0L, 1L)),
+         "stimulus must be 0 (noise) or 1 (signal)")
+
+  probs <- rbind(.sdt_category_probs(thr, rep_len(d, n),
+                                     rep_len(sdratio, n), stimulus, dist))
+  log_dens <- lgamma(rowSums(counts) + 1) - rowSums(lgamma(counts + 1)) +
+    rowSums(counts * log(probs))
+  if (log) log_dens else exp(log_dens)
+}
+
+
+#' @rdname sdt_rating_dist
+#' @export
+#' @examples
+#' # Generate rating data (K=4) for 10 subjects and both stimulus types
+#' dat <- expand.grid(id = 1:10, stimulus = c(0L, 1L))
+#' dat <- cbind(dat, rsdt_rating(nrow(dat), 100, dat$stimulus,
+#'                               d = 1.5, thresholds = c(-0.5, 0, 0.5)))
+#' head(dat)
+rsdt_rating <- function(n, n_trials, stimulus, d, thresholds,
+                        sdratio = 1,
+                        dist = c("normal", "gumbel_min", "gumbel_max",
+                                 "logistic")) {
+  dist <- match.arg(dist)
+  stopif(length(n) != 1 || n < 1, "n must be a single positive integer")
+  stopif(any(n_trials < 1), "n_trials must be positive")
+  stopif(any(!stimulus %in% c(0L, 1L)),
+         "stimulus must be 0 (noise) or 1 (signal)")
+  stopif(any(sdratio <= 0), "sdratio must be positive")
+
+  n_trials <- rep_len(as.integer(n_trials), n)
+  probs <- rbind(.sdt_category_probs(rbind(thresholds), rep_len(d, n),
+                                     rep_len(sdratio, n),
+                                     rep_len(stimulus, n), dist))
+
+  K <- ncol(probs)
+  counts <- matrix(0L, n, K, dimnames = list(NULL, paste0("r", seq_len(K))))
+  for (i in seq_len(n)) {
+    counts[i, ] <- as.integer(stats::rmultinom(1, n_trials[i], probs[i, ]))
+  }
+  counts
+}
+
+
+#' @title Distribution functions for dual-process SDT (DPSDT)
+#'
+#' @description Density and random generation for the dual-process signal
+#'   detection model (Yonelinas, 1994). Extends rating SDT with recollection
+#'   probabilities `Ro` (old items recollected as old) and `Rn` (new items
+#'   recall-rejected) that add mass to the most-confident rating category. These
+#'   are the simulation counterparts of the `dpsdt` version of [sdt_rating()];
+#'   here `Ro`/`Rn` are supplied directly as probabilities in `[0, 1]`.
+#'
+#' @name sdt_dpsdt_dist
+#'
+#' @inheritParams sdt_rating_dist
+#' @param Ro Numeric vector in `[0, 1]`. Recollection probability for old
+#'   (signal) items.
+#' @param Rn Numeric vector in `[0, 1]`. Recollection (recall-to-reject)
+#'   probability for new (noise) items.
+#'
+#' @return `dsdt_dpsdt` returns the (log-)density (multinomial probability).
+#'   `rsdt_dpsdt` returns an integer matrix with one row per observation and
+#'   one rating-count column per category (`r1` ... `rK`).
+#'
+#' @references
+#' Yonelinas, A. P. (1994). Receiver-operating characteristics in recognition
+#'   memory: Evidence for a dual-process model. \emph{Journal of Experimental
+#'   Psychology: Learning, Memory, and Cognition}, \emph{20}(6), 1341--1354.
+#'   \doi{10.1037/0278-7393.20.6.1341}
+#'
+#' @keywords distribution
+#' @export
+#' @examples
+#' # Density for a single observation (K=4) with recollection of old items
+#' dsdt_dpsdt(counts = c(2, 8, 20, 70), stimulus = 1,
+#'            d = 1.5, thresholds = c(-0.5, 0.0, 0.5), Ro = 0.3, Rn = 0)
+dsdt_dpsdt <- function(counts, stimulus, d, thresholds, Ro, Rn,
+                       sdratio = 1,
+                       dist = c("normal", "gumbel_min", "gumbel_max",
+                                "logistic"),
+                       log = FALSE) {
+  dist <- match.arg(dist)
+  stopif(any(sdratio <= 0), "sdratio must be positive")
+  counts <- rbind(counts)
+  dimnames(counts) <- NULL
+  K <- ncol(counts)
+  thr <- rbind(thresholds)
+  stopif(ncol(thr) != K - 1,
+         "thresholds must have length K - 1 = {K - 1}")
+  stopif(any(counts < 0), "counts must be non-negative")
+  stopif(any(Ro < 0 | Ro > 1), "Ro must be a probability in [0, 1]")
+  stopif(any(Rn < 0 | Rn > 1), "Rn must be a probability in [0, 1]")
+
+  n <- max(nrow(counts), length(d), length(sdratio), length(stimulus),
+           length(Ro), length(Rn))
+  if (nrow(counts) != n) {
+    counts <- counts[rep_len(seq_len(nrow(counts)), n), , drop = FALSE]
+  }
+  stimulus <- rep_len(stimulus, n)
+  stopif(any(!stimulus %in% c(0L, 1L)),
+         "stimulus must be 0 (noise) or 1 (signal)")
+
+  probs <- rbind(.sdt_dpsdt_category_probs(thr, rep_len(d, n),
+                                           rep_len(sdratio, n), stimulus, dist,
+                                           rep_len(Ro, n), rep_len(Rn, n)))
+  log_dens <- lgamma(rowSums(counts) + 1) - rowSums(lgamma(counts + 1)) +
+    rowSums(counts * log(probs))
+  if (log) log_dens else exp(log_dens)
+}
+
+
+#' @rdname sdt_dpsdt_dist
+#' @export
+#' @examples
+#' # Generate DPSDT rating data (K=4) for 10 subjects and both stimulus types
+#' dat <- expand.grid(id = 1:10, stimulus = c(0L, 1L))
+#' dat <- cbind(dat, rsdt_dpsdt(nrow(dat), 100, dat$stimulus, d = 1.5,
+#'                              thresholds = c(-0.5, 0, 0.5),
+#'                              Ro = 0.3, Rn = 0.1))
+#' head(dat)
+rsdt_dpsdt <- function(n, n_trials, stimulus, d, thresholds, Ro, Rn,
+                       sdratio = 1,
+                       dist = c("normal", "gumbel_min", "gumbel_max",
+                                "logistic")) {
+  dist <- match.arg(dist)
+  stopif(length(n) != 1 || n < 1, "n must be a single positive integer")
+  stopif(any(n_trials < 1), "n_trials must be positive")
+  stopif(any(!stimulus %in% c(0L, 1L)),
+         "stimulus must be 0 (noise) or 1 (signal)")
+  stopif(any(Ro < 0 | Ro > 1), "Ro must be a probability in [0, 1]")
+  stopif(any(Rn < 0 | Rn > 1), "Rn must be a probability in [0, 1]")
+  stopif(any(sdratio <= 0), "sdratio must be positive")
+
+  n_trials <- rep_len(as.integer(n_trials), n)
+  probs <- rbind(.sdt_dpsdt_category_probs(rbind(thresholds),
+                                           rep_len(d, n),
+                                           rep_len(sdratio, n),
+                                           rep_len(stimulus, n), dist,
+                                           rep_len(Ro, n), rep_len(Rn, n)))
+
+  K <- ncol(probs)
+  counts <- matrix(0L, n, K, dimnames = list(NULL, paste0("r", seq_len(K))))
+  for (i in seq_len(n)) {
+    counts[i, ] <- as.integer(stats::rmultinom(1, n_trials[i], probs[i, ]))
+  }
+  counts
+}
+
+
+#' @title Distribution functions for meta-d' SDT
+#'
+#' @description Density and random generation for the meta-d' model
+#'   (Maniscalco & Lau, 2012). Confidence thresholds are placed using the
+#'   metacognitive sensitivity `metad`, then rescaled so the total "old"/"new"
+#'   response rates match what type-1 `d` predicts. These are the simulation
+#'   counterparts of the `metad` version of [sdt_rating()].
+#'
+#' @name sdt_metad_dist
+#'
+#' @inheritParams sdt_rating_dist
+#' @param metad Numeric vector. Metacognitive sensitivity (type-2 sensitivity),
+#'   on the same balanced \eqn{d_a} scale as `d`, so the M-ratio `metad / d` is
+#'   unaffected by `sdratio`. `metad = d` corresponds to ideal metacognition
+#'   (recovers rating SDT).
+#'
+#' @return `dsdt_metad` returns the (log-)density (multinomial probability).
+#'   `rsdt_metad` returns an integer matrix with one row per observation and
+#'   one rating-count column per category (`r1` ... `rK`).
+#'
+#' @references
+#' Maniscalco, B., & Lau, H. (2012). A signal detection theoretic approach for
+#'   estimating metacognitive sensitivity from confidence ratings.
+#'   \emph{Consciousness and Cognition}, \emph{21}(1), 422--430.
+#'   \doi{10.1016/j.concog.2011.09.021}
+#'
+#' @keywords distribution
+#' @export
+#' @examples
+#' # Density for a single observation (K=4) with imperfect metacognition
+#' dsdt_metad(counts = c(5, 15, 25, 55), stimulus = 1,
+#'            d = 1.5, thresholds = c(-0.5, 0.0, 0.5), metad = 1.0)
+dsdt_metad <- function(counts, stimulus, d, thresholds, metad,
+                       sdratio = 1,
+                       dist = c("normal", "gumbel_min", "gumbel_max",
+                                "logistic"),
+                       log = FALSE) {
+  dist <- match.arg(dist)
+  stopif(any(sdratio <= 0), "sdratio must be positive")
+  counts <- rbind(counts)
+  dimnames(counts) <- NULL
+  K <- ncol(counts)
+  thr <- rbind(thresholds)
+  stopif(ncol(thr) != K - 1,
+         "thresholds must have length K - 1 = {K - 1}")
+  stopif(any(counts < 0), "counts must be non-negative")
+
+  n <- max(nrow(counts), length(d), length(metad), length(sdratio),
+           length(stimulus))
+  if (nrow(counts) != n) {
+    counts <- counts[rep_len(seq_len(nrow(counts)), n), , drop = FALSE]
+  }
+  stimulus <- rep_len(stimulus, n)
+  stopif(any(!stimulus %in% c(0L, 1L)),
+         "stimulus must be 0 (noise) or 1 (signal)")
+
+  probs <- rbind(.sdt_metad_category_probs(thr, rep_len(d, n),
+                                           rep_len(metad, n), stimulus,
+                                           rep_len(sdratio, n), dist))
+  log_dens <- lgamma(rowSums(counts) + 1) - rowSums(lgamma(counts + 1)) +
+    rowSums(counts * log(probs))
+  if (log) log_dens else exp(log_dens)
+}
+
+
+#' @rdname sdt_metad_dist
+#' @export
+#' @examples
+#' # Generate meta-d' rating data (K=4) for 10 subjects and both stimulus types
+#' dat <- expand.grid(id = 1:10, stimulus = c(0L, 1L))
+#' dat <- cbind(dat, rsdt_metad(nrow(dat), 100, dat$stimulus, d = 1.5,
+#'                              thresholds = c(-0.5, 0, 0.5), metad = 1.0))
+#' head(dat)
+rsdt_metad <- function(n, n_trials, stimulus, d, thresholds, metad,
+                       sdratio = 1,
+                       dist = c("normal", "gumbel_min", "gumbel_max",
+                                "logistic")) {
+  dist <- match.arg(dist)
+  stopif(length(n) != 1 || n < 1, "n must be a single positive integer")
+  stopif(any(n_trials < 1), "n_trials must be positive")
+  stopif(any(!stimulus %in% c(0L, 1L)),
+         "stimulus must be 0 (noise) or 1 (signal)")
+  stopif(any(sdratio <= 0), "sdratio must be positive")
+
+  n_trials <- rep_len(as.integer(n_trials), n)
+  probs <- rbind(.sdt_metad_category_probs(rbind(thresholds),
+                                           rep_len(d, n),
+                                           rep_len(metad, n),
+                                           rep_len(stimulus, n),
+                                           rep_len(sdratio, n), dist))
+
+  K <- ncol(probs)
+  counts <- matrix(0L, n, K, dimnames = list(NULL, paste0("r", seq_len(K))))
+  for (i in seq_len(n)) {
+    counts[i, ] <- as.integer(stats::rmultinom(1, n_trials[i], probs[i, ]))
+  }
+  counts
+}
+
+
+#' @title Distribution functions for m-AFC SDT
+#'
+#' @description Density and random generation for m-alternative forced choice
+#'   signal detection theory (DeCarlo, 2012). Models accuracy in tasks where
+#'   one of `m` alternatives contains the signal. Only the `d` parameter
+#'   is estimated (no criterion). All arguments are recycled to the length of
+#'   the longest one, so passing vectors of `d`, `m`, or `n_trials`
+#'   generates (or evaluates) one observation per element.
+#'
+#' @name sdt_mafc_dist
+#'
+#' @param n_correct Integer vector. Number of correct responses.
+#' @param n_trials Integer vector. Total number of trials per observation.
+#' @param m Integer vector. Number of alternatives per observation. Must be
+#'   at least 2.
+#' @param d Numeric vector. Sensitivity: the distance between the signal and
+#'   distractor distributions in SD units. m-AFC assumes a common scale for
+#'   the two distributions, so this is the equal-variance case of the balanced
+#'   index \eqn{d_a} that [sdt_yn()] reports, where it coincides with \eqn{d'}.
+#' @inheritParams SDTdist
+#' @param log Logical. If `TRUE`, returns log-density (default `FALSE`).
+#' @param n Integer. Number of observations to generate. `n_trials`, `m`, and
+#'   `d` are recycled to this length.
+#'
+#' @return `dsdt_mafc` returns the (log-)density (binomial probability).
+#'   `rsdt_mafc` returns an integer vector with the number of correct
+#'   responses per observation.
+#'
+#' @references
+#' DeCarlo, L. T. (2012). On a signal detection approach to m-alternative
+#'   forced choice with bias, with maximum likelihood and Bayesian approaches
+#'   to estimation. \emph{Journal of Mathematical Psychology}, \emph{56}(3),
+#'   196--207. \doi{10.1016/j.jmp.2012.02.004}
+#'
+#' @keywords distribution
+#' @export
+#' @examples
+#' # 4-AFC density
+#' dsdt_mafc(n_correct = 80, n_trials = 100, m = 4, d = 1.5)
+dsdt_mafc <- function(n_correct, n_trials, m, d,
+                      dist = c("normal", "gumbel_min", "gumbel_max",
+                               "logistic"),
+                      log = FALSE) {
+  dist <- match.arg(dist)
+  stopif(any(m < 2), "m must be an integer >= 2")
+
+  n <- max(lengths(list(n_correct, n_trials, m, d)))
+  n_correct <- rep_len(n_correct, n)
+  n_trials <- rep_len(n_trials, n)
+
+  stopif(any(n_correct < 0), "n_correct must be non-negative")
+  stopif(any(n_correct > n_trials), "n_correct must not exceed n_trials")
+
+  pc <- .mafc_pc_r(rep_len(d, n), rep_len(as.integer(m), n), dist)
+  stats::dbinom(n_correct, n_trials, pc, log = log)
+}
+
+
+#' @rdname sdt_mafc_dist
+#' @export
+#' @examples
+#' # Generate 4-AFC data for 20 subjects with varying sensitivity
+#' dat <- data.frame(id = 1:20, n_trials = 200L)
+#' dat$n_correct <- rsdt_mafc(nrow(dat), dat$n_trials, m = 4,
+#'                            d = rnorm(20, 1.5, 0.4))
+#' head(dat)
+rsdt_mafc <- function(n, n_trials, m, d,
+                      dist = c("normal", "gumbel_min", "gumbel_max",
+                               "logistic")) {
+  dist <- match.arg(dist)
+  stopif(length(n) != 1 || n < 1, "n must be a single positive integer")
+  stopif(any(m < 2), "m must be an integer >= 2")
+  stopif(any(n_trials < 1), "n_trials must be positive")
+
+  pc <- .mafc_pc_r(rep_len(d, n), rep_len(as.integer(m), n), dist)
+  stats::rbinom(n, n_trials, pc)
+}
+
+
+# Gauss-Hermite rule for the probabilists' weight (the standard normal density),
+# built by Golub-Welsch on the Hermite Jacobi matrix so that any node count is
+# available without shipping hand-copied constants. Cached, because the
+# eigendecomposition is far too slow to repeat inside a likelihood.
+.gh_cache <- new.env(parent = emptyenv())
+
+.gh_rule <- function(n) {
+  key <- as.character(n)
+  cached <- .gh_cache[[key]]
+  if (!is.null(cached)) return(cached)
+  i <- seq_len(n - 1L)
+  jacobi <- matrix(0, n, n)
+  jacobi[cbind(i, i + 1L)] <- sqrt(i)
+  jacobi[cbind(i + 1L, i)] <- sqrt(i)
+  e <- eigen(jacobi, symmetric = TRUE)
+  ord <- order(e$values)
+  out <- list(nodes = e$values[ord], weights = (e$vectors[1, ord])^2)
+  .gh_cache[[key]] <- out
+  out
+}
+
+# How many nodes the ranking quadrature needs. The integrand gets harder in both
+# the set size (the CDF power concentrates the mass in a tail) and the SD ratio
+# (a wider signal distribution pushes it further out), and Gauss-Hermite
+# converges fast but NON-uniformly, so a single fixed count is either wasteful
+# or wrong. Counts were calibrated against adaptive quadrature over
+# d_a in [0.3, 3.5]: the equal-variance ladder holds max error below 1e-8, and
+# the free-sdratio ladder below 1e-6 across sdratio in [0.5, 2.0]. That interval
+# is chosen to match the default normal(0, 0.3) prior on log sdratio, 97.9% of
+# which falls inside it -- the wider normal(0, 0.5) this replaced left one prior
+# draw in six outside the range the quadrature was verified over. Beyond m = 8
+# with a free sdratio even 128 nodes miss the 1e-6 target; check_data warns.
+.ranking_gh_n <- function(max_m, free_sdratio) {
+  if (free_sdratio) {
+    counts <- c(32L, 48L, 64L, 80L, 96L, 128L)
+    breaks <- c(2, 3, 4, 5, 6)
+  } else {
+    counts <- c(20L, 24L, 32L, 40L, 48L, 64L, 80L, 96L, 128L)
+    breaks <- c(2, 3, 4, 6, 8, 10, 12, 16)
+  }
+  counts[findInterval(max_m, breaks, left.open = TRUE) + 1L]
+}
+
+# Rank probability P(target rank = rank_pos | set size m). Mirrors the Stan
+# sdt_ranking_logp / sdt_ranking_uv_logp kernels; shared by the density,
+# generator, and the sdt_ranking_logmu R companion. Vectorized over d and
+# sdratio (log SD ratio) for a scalar rank_pos and m; the rep(each =) factor
+# aligns per-draw d with the column-major nodes-by-draws matrix.
+.ranking_prob_r <- function(d, rank_pos, m, dist = "gumbel_min",
+                            sdratio = 0) {
+  if (dist == "gumbel_min") {
+    e_neg_g <- exp(-d)
+    log_p <- -d + lgamma(m) + lgamma(rank_pos - 1 + e_neg_g) -
+             lgamma(rank_pos) - lgamma(m + e_neg_g)
+    exp(log_p)
+  } else {
+    n <- max(length(d), length(sdratio))
+    sigma <- rep_len(exp(sdratio), n)
+    # `d` is d_a; the separation in noise-SD units is d * the RMS scale, so the
+    # equal-variance case (sigma = 1) leaves eta untouched.
+    #
+    # Deliberately the free-sdratio ladder regardless of the sdratio values:
+    # this kernel serves log_lik/posterior_epred and the d*/r* functions, where
+    # accuracy matters and speed does not, and a count inferred from the values
+    # would make the result depend on how calls are batched (a vector holding
+    # one exact zero would quadrature differently from that element alone).
+    # configure_model() may compile Stan with the cheaper equal-variance ladder;
+    # both sit inside the calibrated tolerance, so the two agree to ~1e-9.
+    gh <- .gh_rule(.ranking_gh_n(m, free_sdratio = TRUE))
+    delta <- rep_len(d, n) * .sdt_rms_scale(sigma)
+    eta <- outer(gh$nodes, sigma) + rep(delta, each = length(gh$nodes))
+    log_terms <- log(gh$weights) +
+      (m - rank_pos) * stats::pnorm(eta, log.p = TRUE) +
+      (rank_pos - 1) * stats::pnorm(eta, lower.tail = FALSE, log.p = TRUE)
+    exp(lchoose(m - 1, rank_pos - 1) + matrixStats::colLogSumExps(log_terms))
+  }
+}
+
+# All rank probabilities (ranks 1..m), normalized. Returns a length-m vector
+# for scalar input and an observations-by-m matrix for vectorized input.
+.ranking_all_probs_r <- function(d, m, dist = "gumbel_min",
+                                 sdratio = 0) {
+  n <- max(length(d), length(sdratio))
+  probs <- vapply(seq_len(m), function(r) {
+    .ranking_prob_r(rep_len(d, n), r, m, dist, rep_len(sdratio, n))
+  }, numeric(n))
+  if (n == 1) probs / sum(probs) else probs / rowSums(probs)
+}
+
+
+#' @title Distribution functions for Ranking SDT
+#'
+#' @description Density and random generation for ranking signal detection
+#'   theory (Meyer-Grant et al., 2025). Models rank ordering of m items by
+#'   perceived strength. Only `d` is estimated (no criterion or stimulus
+#'   column). Supports Gumbel-min (closed form) and Gaussian UV-SDT
+#'   (numerical integration).
+#'
+#' @name sdt_ranking_dist
+#'
+#' @param counts Integer matrix with one row per observation and one rank-count
+#'   column per rank position (1 = most likely target), or a vector for a
+#'   single observation. Columns beyond a row's set size `m` must be 0.
+#' @param d Numeric vector. Sensitivity: the distance between the target and
+#'   lure distributions. For `dist = "normal"` this is the balanced index
+#'   \eqn{d_a} that [sdt_yn()] reports (in root-mean-square SD units); for
+#'   `dist = "gumbel_min"` the two distributions share a scale and `d` is the
+#'   \eqn{g'} of Meyer-Grant et al. (2025).
+#' @param m Integer vector. Number of ranked items per observation. Must be
+#'   at least 2 and no larger than the number of count columns.
+#' @param sdratio Numeric vector. Ratio of signal to noise standard deviations
+#'   (default 1, i.e., equal variance). Must be positive. Only used when
+#'   `dist = "normal"`.
+#' @param dist Character. The distribution assumed for the latent evidence:
+#'   "gumbel_min" (default), the smallest extreme value distribution with
+#'   cumulative distribution function \eqn{1 - \exp(-\exp(x))}, evaluated in
+#'   closed form; or "normal", Gaussian UV-SDT by numerical integration.
+#' @param log Logical. If `TRUE`, returns log-density (default `FALSE`).
+#' @param n Integer. Number of observations to generate. `n_trials`, `m`,
+#'   `d`, and `sdratio` are recycled to this length.
+#' @param n_trials Integer vector. Number of ranking trials per observation.
+#'
+#' @return `dsdt_ranking` returns the (log-)density (multinomial probability).
+#'   `rsdt_ranking` returns an integer matrix with one row per observation and
+#'   one rank-count column per rank position (`rank1` ... `rank max(m)`); rows
+#'   with a smaller set size have structural zeros in the surplus columns,
+#'   matching the wide format [sdt_ranking()] expects.
+#'
+#' @references
+#' Meyer-Grant, C. G., Kellen, D., Harding, S. M., & Singmann, H. (2025).
+#'   \emph{Extreme-value signal detection theory for recognition memory: The
+#'   parametric road not taken}. PsyArXiv preprint.
+#'   \doi{10.31234/osf.io/qhrfj}
+#'
+#' @keywords distribution
+#' @export
+#' @examples
+#' # Gumbel-min ranking density
+#' dsdt_ranking(counts = c(40, 30, 20, 10), m = 4, d = 1.0)
+dsdt_ranking <- function(counts, m, d, sdratio = 1,
+                         dist = c("gumbel_min", "normal"),
+                         log = FALSE) {
+  dist <- match.arg(dist)
+  stopif(any(sdratio <= 0), "sdratio must be positive")
+  counts <- rbind(counts)
+  n <- nrow(counts)
+  m <- rep_len(as.integer(m), n)
+  d <- rep_len(d, n)
+  sdratio <- rep_len(sdratio, n)
+
+  stopif(any(m < 2), "m must be an integer >= 2")
+  stopif(any(m > ncol(counts)),
+         "m must not exceed the number of count columns")
+  stopif(any(counts < 0), "counts must be non-negative")
+  stopif(any(counts[col(counts) > m] != 0),
+         "Count columns beyond the row's set size (m) must be 0")
+
+  log_dens <- numeric(n)
+  for (m_i in unique(m)) {
+    idx <- which(m == m_i)
+    probs <- rbind(.ranking_all_probs_r(d[idx], m_i, dist,
+                                        log(sdratio[idx])))
+    cnt <- counts[idx, seq_len(m_i), drop = FALSE]
+    log_dens[idx] <- lgamma(rowSums(cnt) + 1) - rowSums(lgamma(cnt + 1)) +
+      rowSums(cnt * log(probs))
+  }
+  if (log) log_dens else exp(log_dens)
+}
+
+
+#' @rdname sdt_ranking_dist
+#' @export
+#' @examples
+#' # Generate ranking data (m=4, Gumbel-min) for 10 subjects
+#' dat <- data.frame(id = 1:10, set_size = 4L)
+#' dat <- cbind(dat, rsdt_ranking(10, 100, m = 4, d = 1.0))
+#' head(dat)
+rsdt_ranking <- function(n, n_trials, m, d, sdratio = 1,
+                         dist = c("gumbel_min", "normal")) {
+  dist <- match.arg(dist)
+  stopif(length(n) != 1 || n < 1, "n must be a single positive integer")
+  stopif(any(n_trials < 1), "n_trials must be positive")
+  stopif(any(m < 2), "m must be an integer >= 2")
+  stopif(any(sdratio <= 0), "sdratio must be positive")
+
+  n_trials <- rep_len(as.integer(n_trials), n)
+  m <- rep_len(as.integer(m), n)
+  d <- rep_len(d, n)
+  sdratio <- rep_len(sdratio, n)
+
+  counts <- matrix(0L, n, max(m),
+                   dimnames = list(NULL, paste0("rank", seq_len(max(m)))))
+  for (m_i in unique(m)) {
+    idx <- which(m == m_i)
+    probs <- rbind(.ranking_all_probs_r(d[idx], m_i, dist,
+                                        log(sdratio[idx])))
+    for (k in seq_along(idx)) {
+      counts[idx[k], seq_len(m_i)] <-
+        as.integer(stats::rmultinom(1, n_trials[idx[k]], probs[k, ]))
+    }
+  }
+  counts
+}
+
+
+############################################################################# !
+# CONTINUOUS DUAL-PROCESS (CDP) SDT                                       ####
+############################################################################# !
+
+# 20-point Gauss-Legendre nodes/weights on [-1, 1], shared by the R-side CDP
+# helpers so they reproduce the Stan quadrature exactly.
+.cdp_gl20_nodes <- c(
+  -9.9312859918509492e-01, -9.6397192727791379e-01,
+  -9.1223442825132591e-01, -8.3911697182221882e-01,
+  -7.4633190646015087e-01, -6.3605368072651512e-01,
+  -5.1086700195082709e-01, -3.7370608871541956e-01,
+  -2.2778585114164508e-01, -7.6526521133497324e-02,
+   7.6526521133497338e-02,  2.2778585114164508e-01,
+   3.7370608871541956e-01,  5.1086700195082709e-01,
+   6.3605368072651512e-01,  7.4633190646015087e-01,
+   8.3911697182221882e-01,  9.1223442825132591e-01,
+   9.6397192727791379e-01,  9.9312859918509492e-01
+)
+.cdp_gl20_weights <- c(
+  1.7614007139152118e-02, 4.0601429800386941e-02,
+  6.2672048334109064e-02, 8.3276741576704749e-02,
+  1.0193011981724044e-01, 1.1819453196151842e-01,
+  1.3168863844917664e-01, 1.4209610931838205e-01,
+  1.4917298647260360e-01, 1.5275338713072585e-01,
+  1.5275338713072585e-01, 1.4917298647260360e-01,
+  1.4209610931838205e-01, 1.3168863844917664e-01,
+  1.1819453196151842e-01, 1.0193011981724044e-01,
+  8.3276741576704749e-02, 6.2672048334109064e-02,
+  4.0601429800386941e-02, 1.7614007139152118e-02
+)
+
+# Bivariate standard-normal CDF P(Z1 <= z1, Z2 <= z2) with correlation rho.
+# Genz (2004) asin-substitution + 20-point Gauss-Legendre: dependency-free and
+# matches the Stan owens_t-based cdp_Phi2 to ~1e-7 (well inside the parity
+# tolerance), so R-side prediction reproduces the likelihood. Vectorized over
+# recycled z1/z2/rho; infinite bounds and rho ~ 0 reduce to closed forms (the
+# quadrature produces NaN there and is overwritten).
+.cdp_phi2 <- function(z1, z2, rho) {
+  n <- max(length(z1), length(z2), length(rho))
+  z1 <- rep_len(z1, n)
+  z2 <- rep_len(z2, n)
+  rho <- rep_len(rho, n)
+
+  asr <- asin(rho)
+  sn <- sin(outer(asr / 2, .cdp_gl20_nodes + 1))
+  vals <- exp((z1 * z2 * sn - (z1 * z1 + z2 * z2) / 2) / (1 - sn * sn))
+  out <- stats::pnorm(z1) * stats::pnorm(z2) +
+    as.vector(vals %*% .cdp_gl20_weights) * asr / (4 * pi)
+
+  small <- abs(rho) < 1e-12
+  if (any(small)) out[small] <- (stats::pnorm(z1) * stats::pnorm(z2))[small]
+  i2 <- is.infinite(z2)
+  if (any(i2)) out[i2] <- ifelse(z2[i2] < 0, 0, stats::pnorm(z1[i2]))
+  i1 <- is.infinite(z1)
+  if (any(i1)) out[i1] <- ifelse(z1[i1] < 0, 0, stats::pnorm(z2[i1]))
+  out
+}
+
+# Confidence thresholds on the strength axis S = F + R, anchored so the old/new
+# boundary (between bin n_new and n_new + 1) sits at `criterion`. Mirrors the
+# Stan cdp_make_thresholds; reduces to symmetric centring when n_new == n_old.
+# Vectorized over draws like .sdt_make_thresholds: criterion/spacing may be
+# vectors and deltas an n-by-(K-2) matrix (a vector describes a single draw).
+# Returns an n-by-(K-1) matrix, or a length-(K-1) vector for a single draw.
+# For log_distance the between-threshold increments are exp(deltas) in
+# threshold order (the anchor carries no delta), so the shared assembler
+# applies directly with the anchor at n_new.
+.cdp_make_thresholds <- function(criterion, spacing, n_new, n_old,
+                                 threshold_type = "parsimonious",
+                                 deltas = NULL) {
+  K_full <- n_new + n_old
+  K1 <- K_full - 1L
+  n <- max(length(criterion), length(spacing),
+           if (is.matrix(deltas)) nrow(deltas) else 0L, 1L)
+  criterion <- rep_len(criterion, n)
+
+  thr <- if (threshold_type == "log_distance") {
+    stopif(is.null(deltas), "deltas is required for log_distance thresholds")
+    if (!is.matrix(deltas)) {
+      deltas <- matrix(deltas, n, length(deltas), byrow = TRUE)
+    }
+    if (nrow(deltas) != n) {
+      deltas <- deltas[rep_len(seq_len(nrow(deltas)), n), , drop = FALSE]
+    }
+    stopif(ncol(deltas) != K_full - 2L,
+           "deltas must have length n_new + n_old - 2 = {K_full - 2L}")
+    .sdt_assemble_thresholds(criterion, exp(deltas), n_new, K1)
+  } else {
+    k <- seq_len(K1)
+    canonical <- if (threshold_type == "equidistant") {
+      k - n_new
+    } else {
+      log(k / (K_full - k)) - log(n_new / (K_full - n_new))
+    }
+    criterion + exp(rep_len(spacing, n)) %o% canonical
+  }
+  if (n == 1L) thr[1L, ] else thr
+}
+
+# Guess-region mass for one strength bin: P(R < rcrit, F < kcrit, c_lo < S < c_hi)
+# with F | R normal (accounts for corr = tanh(rho)). Mirrors Stan cdp_guess_mass.
+# Vectorized over observations: all arguments are length-n vectors (c_lo/c_hi
+# may contain +-Inf per row); the quadrature runs on n-by-20 matrices.
+.cdp_guess_mass_r <- function(mu_F, mu_R, sd_R, corr, c_lo, c_hi, rcrit, kcrit) {
+  t <- 0.5 * (.cdp_gl20_nodes + 1)
+  y <- t / (1 - t)
+  R <- outer(rcrit, y, `-`)
+  cond_sd <- sqrt(pmax(1 - corr * corr, 1e-12))
+  cond_mean <- mu_F + corr * (R - mu_R) / sd_R
+  f_lo <- c_lo - R
+  f_hi <- pmin(c_hi - R, kcrit)
+  mass_f <- pmax(stats::pnorm((f_hi - cond_mean) / cond_sd) -
+                   stats::pnorm((f_lo - cond_mean) / cond_sd), 0)
+  w <- 0.5 * .cdp_gl20_weights / (1 - t)^2
+  pmax(as.vector((stats::dnorm(R, mu_R, sd_R) * mass_f) %*% w), 1e-20)
+}
+
+# CDP probability of a single response category, vectorized over observations.
+# Mirrors Stan cdp_category_prob one-to-one (same branching, same 1e-20 floor,
+# no normalization -- softmax absorbs the shared constant): for a fixed
+# category the judgment type and strength bin are constants, so all n
+# observations vectorize. thresholds is an n-by-(K-1) matrix (or a vector for
+# a shared single draw); the parameters are recycled to n.
+.sdt_cdp_category_prob <- function(cat, thresholds, dfam, drec, sigmar,
+                                   rho, rcrit, kcrit, stimulus, n_new, n_old,
+                                   has_guess) {
+  thr <- rbind(thresholds)
+  dimnames(thr) <- NULL
+  n <- max(nrow(thr), length(dfam), length(drec), length(sigmar),
+           length(rho), length(rcrit), length(stimulus))
+  if (nrow(thr) != n) thr <- thr[rep_len(seq_len(nrow(thr)), n), , drop = FALSE]
+  K_full <- n_new + n_old
+
+  if (cat <= n_new) {
+    type <- 1L
+    conf <- cat
+  } else {
+    r <- cat - n_new
+    block <- (r - 1L) %/% n_old
+    type <- if (has_guess) block + 2L else block + 3L
+    conf <- r - block * n_old
+  }
+  global_k <- if (type == 1L) conf else n_new + conf
+
+  old <- rep_len(stimulus, n) == 1
+  mu_F <- ifelse(old, rep_len(dfam, n), 0)
+  mu_R <- ifelse(old, rep_len(drec, n), 0)
+  sd_R <- ifelse(old, exp(rep_len(sigmar, n)), 1)
+  corr <- tanh(rep_len(rho, n))
+  mu_S <- mu_F + mu_R
+  sigma_S <- sqrt((sd_R + corr)^2 + (1 - corr^2))
+
+  c_lo <- if (global_k == 1L) rep(-Inf, n) else thr[, global_k - 1L]
+  c_hi <- if (global_k == K_full) rep(Inf, n) else thr[, global_k]
+  z_lo <- (c_lo - mu_S) / sigma_S
+  z_hi <- (c_hi - mu_S) / sigma_S
+  p_bin <- stats::pnorm(z_hi) - stats::pnorm(z_lo)
+  if (type == 1L) return(pmax(p_bin, 1e-20))
+
+  rho_RS <- (sd_R + corr) / sigma_S
+  hcrit <- (rep_len(rcrit, n) - mu_R) / sd_R
+  p_know <- .cdp_phi2(hcrit, z_hi, rho_RS) - .cdp_phi2(hcrit, z_lo, rho_RS)
+  if (type == 4L) return(pmax(p_bin - p_know, 1e-20))
+  if (!has_guess) return(pmax(p_know, 1e-20))
+
+  p_guess <- .cdp_guess_mass_r(mu_F, mu_R, sd_R, corr, c_lo, c_hi,
+                               rep_len(rcrit, n), rep_len(kcrit, n))
+  if (type == 2L) p_guess else pmax(p_know - p_guess, 1e-20)
+}
+
+# CDP category probabilities in the canonical order
+#   new(1..n_new), [guess(1..n_old)], know(1..n_old), remember(1..n_old),
+# normalized to a proper pmf. Normal noise only (exact via .cdp_phi2). `rho` is
+# the F-R correlation on the unconstrained scale (tanh applied internally);
+# default 0 = independent CDP. Vectorized over observations like
+# .sdt_category_probs: returns an n-by-K matrix, or a length-K vector when all
+# inputs describe a single observation.
+.sdt_cdp_category_probs <- function(thresholds, dfam, drec, sigmar,
+                                    rcrit, kcrit, stimulus, n_new, n_old = NULL,
+                                    dist = "normal", rho = 0) {
+  if (is.null(n_old)) n_old <- n_new
+  stopif(dist != "normal", "sdt_cdp currently supports only dist = 'normal'")
+  has_guess <- !is.null(kcrit) && all(is.finite(kcrit))
+  K_cat <- n_new + (if (has_guess) 3L else 2L) * n_old
+
+  thr <- rbind(thresholds)
+  n <- max(nrow(thr), length(dfam), length(drec), length(sigmar),
+           length(rho), length(rcrit), length(stimulus))
+  probs <- matrix(0, n, K_cat)
+  for (cat in seq_len(K_cat)) {
+    probs[, cat] <- .sdt_cdp_category_prob(cat, thr, dfam, drec, sigmar,
+                                           rho, rcrit, kcrit, stimulus,
+                                           n_new, n_old, has_guess)
+  }
+  probs <- probs / rowSums(probs)
+  if (n == 1L && !is.matrix(thresholds)) probs[1L, ] else probs
+}
+
+
+#' @title Distribution functions for Continuous Dual-Process SDT (CDP)
+#' @description Density and random generation for the continuous dual-process
+#'   signal detection theory model (Wixted & Mickes, 2010). Two correlated
+#'   continuous dimensions, Familiarity (F) and Recollection (R), generate the
+#'   aggregate strength S = F + R that drives old/new confidence; Remember/Know
+#'   judgments split "old" responses on R, and an optional Know/Guess split uses
+#'   F. The response is a vector of counts across the response categories
+#'   (multinomial likelihood), in the same format [sdt_cdp()] is fit to. See
+#'   [sdt_cdp()] for the model and [sdt_rating()] when no R/K split is
+#'   available.
+#' @name sdt_cdp_dist
+#' @param counts Integer matrix with one row per observation and one column per
+#'   response category in the canonical order `new`, `[guess]`, `know`,
+#'   `remember` (each block ordered by confidence; see [sdt_cdp()]), or a
+#'   vector for a single observation. `n_new + 2 * n_old` columns (R/K) or
+#'   `n_new + 3 * n_old` (R/K/G).
+#' @param stimulus Integer vector (0/1). Stimulus type: 0 = new/lure,
+#'   1 = old/target.
+#' @param dfam,drec Numeric vectors. Familiarity and recollection
+#'   sensitivities: the target means on the F and R axes, each in units of the
+#'   corresponding lure SD (both lure SDs are 1). They are component means of a
+#'   bivariate latent space, not the balanced \eqn{d_a} that the other SDT
+#'   models report as `d` -- the old/new decision here is read off the aggregate
+#'   strength S = F + R, so the model's discriminability is a derived quantity
+#'   rather than either of these.
+#' @param thresholds Numeric vector of `n_new + n_old - 1` ordered confidence
+#'   thresholds on the aggregate F+R axis, or a matrix with one row per
+#'   observation.
+#' @param rcrit Numeric vector. Remember criterion on the recollection axis.
+#' @param kcrit Know criterion on the familiarity axis. `NULL` (default) for
+#'   the R/K model; finite values enable the R/K/G model.
+#' @param sigmar Numeric vector. Log SD of the recollection target
+#'   distribution (0 = SD 1).
+#' @param rho Numeric vector. F-R correlation on the unconstrained scale;
+#'   `tanh(rho)` is the correlation. 0 (default) = independent processes
+#'   (classic CDP).
+#' @param n_new Integer number of "new" confidence levels. Defaults to a
+#'   symmetric split of the confidence scale; the number of "old" levels
+#'   follows as `length(thresholds) + 1 - n_new`.
+#' @param dist Noise distribution. Only `"normal"` is currently supported.
+#' @param log Logical; if `TRUE` return the log-density (default `FALSE`).
+#' @param n Integer. Number of observations to generate. `n_trials`,
+#'   `stimulus`, `thresholds`, and the model parameters are recycled to this
+#'   length.
+#' @param n_trials Integer vector. Number of trials per observation.
+#' @return `dsdt_cdp` returns the (log-)density (multinomial probability).
+#'   `rsdt_cdp` returns an integer matrix with one row per observation and the
+#'   canonical response count columns (`new1`, ..., `remember<K>`) that
+#'   [sdt_cdp()] expects -- `cbind()` it to a design data frame for a
+#'   ready-to-fit data set.
+#' @references
+#' Wixted, J. T., & Mickes, L. (2010). A continuous dual-process model of
+#'   remember/know judgments. \emph{Psychological Review}, \emph{117}(4),
+#'   1025--1054. \doi{10.1037/a0020874}
+#' @keywords distribution
+#' @export
+#' @examples
+#' # CDP density (R/K, 1 new + 3 old levels: 3 thresholds, 7 count columns)
+#' dsdt_cdp(
+#'   counts = c(40, 5, 12, 30, 10, 18, 60), stimulus = 1,
+#'   dfam = 0.8, drec = 1.0,
+#'   thresholds = c(-0.5, 0.3, 1.0),
+#'   rcrit = 0.7, n_new = 1
+#' )
+dsdt_cdp <- function(counts, stimulus, dfam, drec, thresholds,
+                     rcrit, kcrit = NULL, sigmar = 0, rho = 0,
+                     n_new = NULL, dist = "normal", log = FALSE) {
+  dist <- match.arg(dist)
+  counts <- rbind(counts)
+  dimnames(counts) <- NULL
+  thr <- rbind(thresholds)
+  K_full <- ncol(thr) + 1L
+  if (is.null(n_new)) n_new <- K_full %/% 2L
+  n_old <- K_full - n_new
+  has_guess <- !is.null(kcrit) && all(is.finite(kcrit))
+  expected <- n_new + (if (has_guess) 3L else 2L) * n_old
+  stopif(ncol(counts) != expected, "counts must have {expected} columns")
+  stopif(any(counts < 0), "counts must be non-negative")
+
+  n <- max(nrow(counts), length(stimulus), length(dfam), length(drec),
+           length(sigmar), length(rho), length(rcrit))
+  if (nrow(counts) != n) {
+    counts <- counts[rep_len(seq_len(nrow(counts)), n), , drop = FALSE]
+  }
+  stimulus <- rep_len(stimulus, n)
+  stopif(any(!stimulus %in% c(0L, 1L)),
+         "stimulus must be 0 (noise) or 1 (signal)")
+
+  probs <- rbind(.sdt_cdp_category_probs(thr, rep_len(dfam, n),
+                                         rep_len(drec, n),
+                                         rep_len(sigmar, n), rep_len(rcrit, n),
+                                         kcrit, stimulus, n_new, n_old, dist,
+                                         rep_len(rho, n)))
+  log_dens <- lgamma(rowSums(counts) + 1) - rowSums(lgamma(counts + 1)) +
+    rowSums(counts * log(probs))
+  if (log) log_dens else exp(log_dens)
+}
+
+
+#' @rdname sdt_cdp_dist
+#' @export
+#' @examples
+#' # Generate CDP count data (R/K, 3 new + 3 old levels) for 10 subjects
+#' dat <- expand.grid(id = 1:10, stimulus = c(0L, 1L))
+#' dat <- cbind(dat, rsdt_cdp(nrow(dat), 100, dat$stimulus,
+#'                            dfam = 0.8, drec = 1.0,
+#'                            thresholds = c(-1.1, -0.5, 0, 0.6, 1.3),
+#'                            rcrit = 0.5, n_new = 3))
+#' head(dat)
+rsdt_cdp <- function(n, n_trials, stimulus, dfam, drec, thresholds,
+                     rcrit, kcrit = NULL, sigmar = 0, rho = 0,
+                     n_new = NULL, dist = "normal") {
+  dist <- match.arg(dist)
+  stopif(length(n) != 1 || n < 1, "n must be a single positive integer")
+  stopif(any(n_trials < 1), "n_trials must be positive")
+  stopif(any(!stimulus %in% c(0L, 1L)),
+         "stimulus must be 0 (noise) or 1 (signal)")
+
+  thr <- rbind(thresholds)
+  K_full <- ncol(thr) + 1L
+  if (is.null(n_new)) n_new <- K_full %/% 2L
+  n_old <- K_full - n_new
+  has_guess <- !is.null(kcrit) && all(is.finite(kcrit))
+
+  n_trials <- rep_len(as.integer(n_trials), n)
+  probs <- rbind(.sdt_cdp_category_probs(thr, rep_len(dfam, n),
+                                         rep_len(drec, n),
+                                         rep_len(sigmar, n), rep_len(rcrit, n),
+                                         kcrit, rep_len(stimulus, n),
+                                         n_new, n_old, dist, rep_len(rho, n)))
+  cols <- .sdt_cdp_response_cols(n_new, n_old, has_guess)
+  counts <- matrix(0L, n, ncol(probs), dimnames = list(NULL, cols))
+  for (i in seq_len(n)) {
+    counts[i, ] <- as.integer(stats::rmultinom(1, n_trials[i], probs[i, ]))
+  }
+  counts
 }
