@@ -20,9 +20,12 @@ inst/doc
 
 # Local / private directories
 .claude/
-local/
+local/*
+!local/exploration
 bmm-dev
 
 # Internal test artifacts
 /tests/internal/cmdstanr_output/
 /tests/internal/*cache*
+# CI memory checkout — never commit into the code repo
+.claude-memory/
