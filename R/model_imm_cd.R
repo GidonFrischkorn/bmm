@@ -77,10 +77,46 @@
   out
 }
 
-#' @rdname imm
+#' @title Interference measurement model for change detection (not available)
+#' @name imm_cd
+#' @description
+#' `imm_cd()` is not available in this version of bmm. The model is implemented
+#' but cannot currently run: it needs the per-trial non-target and lure-index
+#' matrices that `check_data.non_targets()` used to attach, and those were
+#' removed when the continuous reproduction models moved to the circular-mixture
+#' custom families. Porting the model to that architecture is the outstanding
+#' work.
+#'
+#' `sdm_cd()` and `mixture2p_cd()` are unaffected and still work.
+#'
+#' @param response The name of the variable in the dataset containing the binary
+#'   change detection response, coded 0 = "same" and 1 = "change".
+#' @param probe The name of the variable containing the probed feature in
+#'   radians.
+#' @param target The name of the variable containing the feature that was shown
+#'   at the probed location, in radians.
+#' @param nt_features A character vector with the names of the non-target
+#'   variables, in radians and centered relative to the target.
+#' @param nt_distances A vector of names of the columns containing the distances
+#'   of non-target items to the target item.
+#' @param set_size Name of the column containing the set size variable, or a
+#'   numeric value if the set size is fixed.
+#' @param regex Logical. If TRUE, `nt_features` and `nt_distances` are
+#'   interpreted as regular expressions.
+#' @param version Character. Only `"full"` was ever supported.
+#' @param links A list of links for the model parameters
+#' @param ... used internally for testing, ignore it
+#' @return Nothing; the function always throws an error.
+#' @keywords bmmodel
 #' @export
 imm_cd <- function(response, probe, target, nt_features, nt_distances, set_size,
                    regex = FALSE, version = "full", links = NULL, ...) {
+  stop2(
+    "imm_cd() is not available in this version of bmm. The change detection \\
+    variant of the interference measurement model has not been ported to the \\
+    circular-mixture custom family architecture, which removed the non-target \\
+    data it depends on. sdm_cd() and mixture2p_cd() are unaffected."
+  )
   call <- match.call()
   stop_missing_args()
   stopif(

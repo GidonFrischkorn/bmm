@@ -63,7 +63,39 @@
   out
 }
 
-#' @rdname mixture2p
+#' @title `r .model_mixture2p_cd()$name`
+#' @name mixture2p_cd
+#' @details
+#' `r model_info(.model_mixture2p_cd())`
+#'
+#' Call `mixture2p_cd()` directly; `mixture2p()` builds the continuous
+#' reproduction model only.
+#' @param response The name of the variable in the dataset containing the binary
+#'   change detection response, coded 0 = "same" and 1 = "change".
+#' @param probe The name of the variable containing the probed feature in
+#'   radians.
+#' @param target The name of the variable containing the feature that was shown
+#'   at the probed location, in radians.
+#' @param links A list of links for the model parameters
+#' @param ... used internally for testing, ignore it
+#' @return An object of class `bmmodel`
+#' @keywords bmmodel
+#' @references
+#' Zhang, W., & Luck, S. J. (2008). Discrete fixed-resolution representations in
+#'   visual working memory. \emph{Nature}, \emph{453}(7192), 233--235.
+#'
+#' Lin, H. Y., & Oberauer, K. (2022). An interference model for visual working
+#'   memory: Applications to the change detection task. \emph{Cognitive
+#'   Psychology}, \emph{133}, 101463. \doi{10.1016/j.cogpsych.2022.101463}
+#' @examplesIf isTRUE(Sys.getenv("BMM_EXAMPLES"))
+#' dat <- data.frame(target = 0, probe = runif(2000, -pi, pi))
+#' dat$resp <- rmixture2p_cd(2000, dat$probe, kappa = 5, p_mem = 0.7)
+#' fit <- bmm(
+#'   formula = bmmformula(kappa ~ 1, thetat ~ 1),
+#'   data = dat,
+#'   model = mixture2p_cd(response = "resp", probe = "probe", target = "target"),
+#'   cores = 4, iter = 500, backend = "cmdstanr"
+#' )
 #' @export
 mixture2p_cd <- function(response, probe, target, links = NULL, ...) {
   call <- match.call()

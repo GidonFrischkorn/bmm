@@ -28,16 +28,15 @@ test_that("mixture2p_cd fixes mu and criterion but leaves them estimable", {
   expect_true("criterion" %in% names(still_fixed$fixed_parameters))
 })
 
-test_that("mixture2p() dispatches on the response arguments", {
+test_that("mixture2p() builds the continuous reproduction model only", {
   expect_s3_class(mixture2p(resp_error = "y"), "mixture2p")
   expect_false(inherits(mixture2p(resp_error = "y"), "change_detection"))
 
-  cd <- mixture2p(response = "resp", probe = "probe", target = "target")
+  # the circular-mixture cleanup made mixture2p() a plain constructor again, so
+  # the change detection model is reached through mixture2p_cd() alone
+  cd <- mixture2p_cd(response = "resp", probe = "probe", target = "target")
   expect_s3_class(cd, "mixture2p_cd")
-
-  expect_error(mixture2p(), "Provide either")
-  expect_error(mixture2p(resp_error = "y", response = "r"), "not both")
-  expect_error(mixture2p(response = "r", probe = "p"), "all of")
+  expect_error(mixture2p(response = "resp", probe = "probe"), "resp_error")
 })
 
 test_that("mixture2p_de and mixture2p agree for continuous reproduction", {

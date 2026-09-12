@@ -582,9 +582,19 @@ native_transform.default <- function(model, linpred, data, ...) {
 #'
 #' @keywords internal
 #' @noRd
+# A softmax is not an elementwise inverse link, so a model whose likelihood
+# normalises its weights that way cannot say so through model$links: that list
+# is handed to brms::custom_family(), which only understands elementwise links,
+# and declaring "softmax" there makes Stan code generation fail. Which
+# parameters are softmaxed is a property of the model class instead, which is
+# what .is_softmax_param() reports and what native_parameters() already uses.
+# A declared "softmax" link is still honoured, for models that are not built on
+# a custom family.
 .np_softmax_pars <- function(model, pars) {
   links <- unlist(model$links)
-  pars[pars %in% names(links)[links == "softmax"]]
+  declared <- pars[pars %in% names(links)[links == "softmax"]]
+  by_class <- pars[vapply(pars, .is_softmax_param, logical(1), model = model)]
+  union(declared, by_class)
 }
 
 

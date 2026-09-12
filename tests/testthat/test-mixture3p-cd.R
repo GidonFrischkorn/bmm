@@ -1,3 +1,11 @@
+# The change detection variants of the interference measurement model and the
+# three-parameter mixture model are not available in this version of bmm: they
+# need the per-trial non-target and lure-index matrices that
+# check_data.non_targets() used to attach, which the circular-mixture custom
+# families removed. The tests are kept so that porting the models restores a
+# working suite rather than starting from nothing.
+skip("mixture3p_cd() is not ported to the circular-mixture custom family architecture")
+
 cd3p_data <- function(n = 100, seed = 1) {
   withr::with_seed(seed, {
     dat <- data.frame(

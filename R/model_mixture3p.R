@@ -22,14 +22,13 @@
       ),
       thetant = "Mixture weight for non-target responses"
     ),
-    # mixture3p_funs.stan normalises the weights with log_sum_exp over the
-    # components present on a trial, with guessing as the reference category:
-    # that is a softmax, and native_transform() has to undo it. Only this
-    # version does so -- the capacity-limited ones parameterise the weights
-    # directly, which is why .compute_softmax_conditional_effects() checks for
-    # the mixture3p_simple class.
+    # thetat and thetant are softmaxed inside the likelihood, but this list is
+    # handed to brms::custom_family(), which only understands elementwise
+    # links, so they have to be declared "identity" here. Which parameters are
+    # softmaxed is carried by the model class instead -- see
+    # .is_softmax_param().
     links = list(
-      mu = "tan_half", kappa = "log", thetat = "softmax", thetant = "softmax"
+      mu = "tan_half", kappa = "log", thetat = "identity", thetant = "identity"
     ),
     priors = list(
       mu = list(main = "student_t(1, 0, 1)"),
