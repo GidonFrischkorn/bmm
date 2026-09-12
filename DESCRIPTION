@@ -38,6 +38,7 @@ Imports:
     stats,
     withr
 Suggests:
+    BH,
     bookdown,
     cmdstanr (>= 0.7.0),
     cowplot,
@@ -49,6 +50,7 @@ Suggests:
     knitr,
     mixtur,
     MPTinR,
+    RcppEigen,
     remotes,
     rmarkdown,
     rstan,
