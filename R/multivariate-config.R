@@ -80,6 +80,75 @@ merge_stanvars <- function(stanvars_list) {
   structure(unclass(merged)[!duplicated(keys)], class = "stanvars")
 }
 
+# Stan code outside the functions block lands in the joint model once, so a
+# component may only contribute it when that cannot collide with another
+# component. Two things make it collide:
+#
+#   - data sized to one component's observations. The joint model indexes it by
+#     the stacked row number, so the component would silently read another
+#     component's rows.
+#   - the same name carrying different content in two components, where
+#     merge_stanvars() would keep whichever came first.
+#
+# Constants that are neither -- lookup tables, quadrature nodes -- are shared by
+# construction and safe. The circular-mixture models rely on this: every one of
+# them injects the same kappa lookup table.
+mv_check_stanvar_blocks <- function(components) {
+  entries <- list()
+  for (comp in components) {
+    for (v in unclass(comp$cfg$stanvars %||% list())) {
+      if ((v$block %||% "") == "functions") next
+      value <- v$sdata %||% v$x
+      entries[[length(entries) + 1L]] <- nlist(
+        model = class(comp$model)[length(class(comp$model))],
+        name = v$name %||% "",
+        block = v$block %||% "",
+        value,
+        row_aligned = NROW(value) == nrow(comp$data)
+      )
+    }
+  }
+  if (length(entries) == 0) {
+    return(invisible(NULL))
+  }
+
+  # only the data block can ever be shared. Code injected into tdata, model,
+  # likelihood and the rest is written once for the whole joint model but
+  # assumes it is the only likelihood there, so it can never be composed.
+  for (e in entries) {
+    stopif(
+      e$block != "data",
+      "The {e$model} model cannot be used in a multivariate bmm model: it \\
+      injects Stan code into the '{e$block}' block, which would conflict with \\
+      the other components."
+    )
+  }
+
+  for (e in entries) {
+    stopif(
+      e$row_aligned,
+      "The {e$model} model cannot be used in a multivariate bmm model: it \\
+      injects '{e$name}' into the Stan '{e$block}' block with one row per \\
+      observation of its own data, which the joint model would index by the \\
+      stacked row number."
+    )
+  }
+
+  names_seen <- vapply(entries, function(e) e$name, character(1))
+  for (nm in unique(names_seen)) {
+    same <- entries[names_seen == nm]
+    first <- same[[1]]
+    clashes <- !vapply(same, function(e) identical(e$value, first$value), logical(1))
+    stopif(
+      any(clashes),
+      "Components {collapse_comma(unique(vapply(same, function(e) e$model, character(1))))} \\
+      each inject a different '{nm}' into the Stan '{first$block}' block. Only \\
+      one of them would reach the joint model."
+    )
+  }
+  invisible(NULL)
+}
+
 ############################################################################# !
 # MULTIVARIATE MODEL CONFIGURATION                                       ####
 ############################################################################# !
@@ -99,6 +168,7 @@ configure_fit.mvbmmformula <- function(formula, data = NULL, model = NULL, prior
     components created by bmm_component() with `+`."
   )
   components <- lapply(spec, mv_configure_component)
+  mv_check_stanvar_blocks(components)
   validate_component_resps(components)
   check_shared_random_effects(spec)
   warn_factor_level_mismatch(spec)
@@ -144,20 +214,6 @@ mv_configure_component <- function(component) {
   data <- check_data(model, component$data, user_formula)
   formula <- check_formula(model, data, user_formula)
   cfg <- configure_model(model, data, formula)
-
-  blocks <- vapply(
-    unclass(cfg$stanvars %||% list()),
-    function(v) v$block %||% "",
-    character(1)
-  )
-  bad_blocks <- setdiff(unique(blocks), "functions")
-  stopif(
-    length(bad_blocks) > 0,
-    "The {class(model)[length(class(model))]} model cannot be used in a \\
-    multivariate bmm model: it injects Stan code into the \\
-    {collapse_comma(bad_blocks)} block(s), which would conflict with the \\
-    other components."
-  )
 
   resp <- all.vars(cfg$formula$formula[[2]])[1]
   # brms refers to responses by their sanitized name in multivariate models,

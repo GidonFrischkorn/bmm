@@ -132,15 +132,18 @@ test_that("data columns clashing with subset indicators are rejected", {
 })
 
 test_that("component priors are tagged with the sanitized response name", {
+  # mixture2p's parameters are distributional parameters of a custom family, so
+  # a prior targets them with dpar rather than nlpar, and their intercept has
+  # its own class instead of being class "b" with coef "Intercept"
   user_prior <- brms::set_prior("normal(1, 0.5)",
-    class = "b", coef = "Intercept", nlpar = "kappa"
+    class = "Intercept", dpar = "kappa"
   )
   joint <- bmm_component(mv_f_mixture,
     model = mixture2p(resp_error = "error"), data = mv_dat_vwm, prior = user_prior
   ) + mv_comp_lognormal
   cfg <- configure_fit(joint)
 
-  kappa_row <- cfg$prior[cfg$prior$nlpar == "kappa" & cfg$prior$coef == "Intercept", ]
+  kappa_row <- cfg$prior[cfg$prior$dpar == "kappa" & cfg$prior$class == "Intercept", ]
   expect_equal(kappa_row$prior, "normal(1, 0.5)")
   expect_equal(kappa_row$resp, "error")
   expect_true(all(cfg$prior$resp %in% c("error", "rt")))
@@ -163,9 +166,12 @@ test_that("multivariate standata matches the univariate standata per component",
   expect_equal(sd_mv$N, nrow(mv_dat_vwm) + nrow(mv_dat_rt))
   expect_equal(sd_mv$N_error, sd_uni$N)
   expect_equal(sd_mv$Y_error, sd_uni$Y)
-  expect_equal(sd_mv$X_error_kappa, sd_uni$X_kappa)
-  expect_equal(sd_mv$X_kappa2_error, sd_uni$X_kappa2)
-  expect_equal(sd_mv$Z_1_error_kappa_1, sd_uni$Z_1_kappa_1)
+  # brms names a distributional parameter's blocks <what>_<dpar>_<resp>; the
+  # old <what>_<resp>_<nlpar> spelling belonged to the mixture-family version,
+  # which also carried a kappa2 component that the custom family has no use for
+  expect_equal(sd_mv$X_kappa_error, sd_uni$X_kappa)
+  expect_equal(sd_mv$X_thetat_error, sd_uni$X_thetat)
+  expect_equal(sd_mv$Z_1_kappa_error_1, sd_uni$Z_1_kappa_1)
   expect_equal(sd_mv$N_rt, nrow(mv_dat_rt))
   expect_equal(as.vector(sd_mv$Y_rt), mv_dat_rt$rt)
   expect_equal(sd_mv$M_1, 3)
@@ -196,7 +202,7 @@ test_that("two measurement models share one correlation matrix", {
 
   scode <- stancode(mv_comp_mixture + mv_comp_ddm)
   expect_match(scode, "ddm_lpdf", fixed = TRUE)
-  expect_match(scode, "von_mises", fixed = TRUE)
+  expect_match(scode, "mixture2p_simple_lpdf", fixed = TRUE)
 })
 
 test_that("the m3 matrix response survives multivariate composition", {
@@ -254,7 +260,12 @@ test_that("the same model on two tasks deduplicates its Stan functions", {
 })
 
 test_that("components without init_ranges produce the default init", {
-  cfg <- configure_fit(mv_comp_mixture + mv_comp_lognormal)
+  # plain brms families carry no init_ranges; mixture2p does, so it cannot
+  # stand in here any more
+  mv_comp_gaussian <- bmm_component(bmf(error ~ 1 + (1 | p | id)),
+    family = gaussian(), data = mv_dat_vwm
+  )
+  cfg <- configure_fit(mv_comp_gaussian + mv_comp_lognormal)
   expect_equal(cfg$config_args$init, 1)
 })
 

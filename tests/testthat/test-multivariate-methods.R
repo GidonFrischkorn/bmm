@@ -61,7 +61,8 @@ test_that("parameters() reports all component parameters with their response", {
 
   expect_s3_class(pars, "bmm_parameters")
   expect_true(all(c("parameter", "response") %in% names(pars)))
-  expect_true(all(c("mu1", "kappa", "thetat") %in% pars$parameter[pars$response == "error"]))
+  # the custom family renamed mu1 to mu (see deprecated_parameters)
+  expect_true(all(c("mu", "kappa", "thetat") %in% pars$parameter[pars$response == "error"]))
   expect_equal(pars$parameter[pars$response == "rt"], "sigma")
   expect_match(attr(pars, "model_name"), "2 components")
   expect_output(print(pars), "sigma")
